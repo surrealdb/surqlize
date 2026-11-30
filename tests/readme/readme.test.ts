@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { connectSurreal, useFreshDatabase } from "../helpers/db";
 import { checkBlocks, readReadme } from "./check";
 import { extractBlocks } from "./extract";
+import { runBlock } from "./run";
 
 /**
  * README harness. Every TypeScript block in README.md is type-checked against
@@ -105,3 +107,48 @@ describe("README code blocks type-check", () => {
 		});
 	}
 });
+
+/**
+ * The `run` blocks, run in order against the server at `SURREAL_URL`, in a
+ * namespace and database of their own. Without `SURREAL_URL` they are
+ * skipped: they are still type-checked above.
+ */
+describe("README code blocks run", () => {
+	const runnable = blocks.filter((block) => block.mode === "run");
+	const server = process.env.SURREAL_URL;
+	let cleanup: (() => Promise<void>) | undefined;
+
+	beforeAll(async () => {
+		if (server) cleanup = await freshDatabase();
+	});
+
+	afterAll(() => cleanup?.());
+
+	test("the README has blocks that run", () => {
+		expect(runnable.length).toBeGreaterThan(0);
+	});
+
+	for (const block of runnable) {
+		test.skipIf(!server)(
+			`README.md:${block.line} (block ${block.index}) runs`,
+			() => runBlock(block),
+			30_000,
+		);
+	}
+});
+
+/**
+ * A namespace and database of their own for the `run` blocks, which the
+ * prelude's `layer` selects. Returns what removes them.
+ */
+async function freshDatabase(): Promise<() => Promise<void>> {
+	const admin = await connectSurreal();
+	// biome-ignore lint/correctness/useHookAtTopLevel: a test helper, not a React hook
+	const { namespace, database } = await useFreshDatabase(admin, "readme");
+	process.env.README_NAMESPACE = namespace;
+	process.env.README_DATABASE = database;
+	return async () => {
+		await admin.query(`REMOVE NAMESPACE ${namespace}`);
+		await admin.close();
+	};
+}

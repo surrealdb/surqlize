@@ -4,7 +4,10 @@ import { edge, expr, t, table } from "../../src";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
 import type { DefinableSchema } from "../../src/schema/ddl/define";
-import { withTestDb } from "./setup";
+import { atLeast, serverVersion } from "../helpers/db";
+import { SURREALDB_4_CHANGED, testUnless, withTestDb } from "./setup";
+
+const surreal4 = atLeast(await serverVersion(), 4, 0);
 
 describe("Diffing a schema against a database", () => {
 	const db = withTestDb({ perTest: true });
@@ -116,34 +119,37 @@ describe("Diffing a schema against a database", () => {
 		expect(up).toEqual([]);
 	});
 
-	test("renames a field, carrying the value across", async () => {
-		await migrate([table("account", { username: t.string() })]);
-		await db().surreal.query("CREATE account:1 SET username = 'alice';");
+	testUnless(surreal4, SURREALDB_4_CHANGED.fieldChange)(
+		"renames a field, carrying the value across",
+		async () => {
+			await migrate([table("account", { username: t.string() })]);
+			await db().surreal.query("CREATE account:1 SET username = 'alice';");
 
-		const renamed = table("account", {
-			displayName: t.string().was("username"),
-		});
+			const renamed = table("account", {
+				displayName: t.string().was("username"),
+			});
 
-		const up = await pending([renamed]);
-		expect(up).toEqual([
-			"DEFINE FIELD displayName ON TABLE account TYPE string;",
-			"UPDATE account SET displayName = username;",
-			"REMOVE FIELD username ON TABLE account;",
-			"UPDATE account UNSET username;",
-		]);
+			const up = await pending([renamed]);
+			expect(up).toEqual([
+				"DEFINE FIELD displayName ON TABLE account TYPE string;",
+				"UPDATE account SET displayName = username;",
+				"REMOVE FIELD username ON TABLE account;",
+				"UPDATE account UNSET username;",
+			]);
 
-		await migrate([renamed]);
+			await migrate([renamed]);
 
-		const [rows] = await db().surreal.query(
-			"SELECT displayName FROM account;",
-			{
-				decoder: Schema.Tuple([
-					Schema.Array(Schema.Struct({ displayName: Schema.String })),
-				]),
-			},
-		);
-		expect(rows[0]?.displayName).toBe("alice");
-	});
+			const [rows] = await db().surreal.query(
+				"SELECT displayName FROM account;",
+				{
+					decoder: Schema.Tuple([
+						Schema.Array(Schema.Struct({ displayName: Schema.String })),
+					]),
+				},
+			);
+			expect(rows[0]?.displayName).toBe("alice");
+		},
+	);
 
 	test("a rename is idempotent once applied", async () => {
 		await migrate([table("account", { username: t.string() })]);

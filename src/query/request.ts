@@ -1,6 +1,26 @@
 import {
+	type ApiFailure,
+	type ApiInvokeFields,
+	type ApiOptions,
+	type BatchOptions,
+	type Bindings,
+	type BoundQuery,
+	type BufferKeysOf,
 	type Capability,
+	type Classifier,
+	type Err,
 	isTransactionConflict,
+	type LiveOfOptions,
+	type LiveOptions,
+	type LiveQueryId,
+	type NoIndexSignature,
+	type Ok,
+	type OnlyKeysOf,
+	type QueryInput,
+	type QueryOptions,
+	type RecordId,
+	type RunOptions,
+	type Statement,
 	SurrealAlreadyExistsError,
 	SurrealConfigurationError,
 	SurrealNotAllowedError,
@@ -12,12 +32,17 @@ import {
 	SurrealThrownError,
 	SurrealTimeoutError,
 	SurrealValidationError,
+	type Table,
+	type Tagged,
+	type TransactionOptions,
+	type WithoutDecoder,
 } from "surrealdb";
 import type {
 	CallOptions,
-	PromiseQueryable,
+	LiveSubscription,
+	Only,
+	PromiseApiAnswer,
 	PromiseSession,
-	PromiseSessionHandle,
 	SurrealClient,
 } from "surrealdb/promise";
 import { DuplicateSurrealError, OrmError } from "../error";
@@ -57,24 +82,117 @@ export type Needs<S, C> = [C] extends [S]
 export type OrmCapability = Capability.Live | Capability.Transactions;
 
 /**
- * A connection whatever its layer provided, as Surqlize keeps it once an entry
- * has checked what it needs, and as the migrator takes it: it sends only
- * `query`, which every connection has. The SDK's `S` is invariant, so a client
- * whose layer provided more than the capabilities, such as one over a test
- * transport, is not a `SurrealConnection` of fewer: `any` is the one argument
- * that every `S` fits. A session's handle is named too, as the compiler relates
- * it to a session of `any` only through its own type.
+ * What the migrator sends through: SurrealQL with its bindings, and no
+ * decoder, which every connection runs whatever its layer provided. A client
+ * over WebSocket or over HTTP fits it, as do one with more services than the
+ * capabilities, a session, and a transaction's handle.
+ *
+ * It restates the SDK's form of `query` without a decoder rather than naming
+ * the SDK's `PromiseQueryCall`, which does not relate across `S` in either
+ * direction, though the same form written out does.
  */
-export type AnyConnection =
-	// biome-ignore lint/suspicious/noExplicitAny: every client's `S` fits; each entry checks what it needs with `Needs`
-	SurrealConnection<any> | PromiseSessionHandle<any>;
+export interface QueryConnection {
+	readonly query: <
+		const O extends QueryOptions & CallOptions = QueryOptions & CallOptions,
+	>(
+		query: QueryInput,
+		options?: WithoutDecoder &
+			QueryOptions &
+			CallOptions &
+			O &
+			NoIndexSignature<O> &
+			OnlyKeysOf<O, QueryOptions & CallOptions>,
+	) => PromiseLike<readonly unknown[]>;
+}
+
+/** The options of a call without a decoder: what `Options` allows, exactly. */
+type Exactly<O, Options> = Options &
+	CallOptions &
+	O &
+	NoIndexSignature<O> &
+	OnlyKeysOf<O, Options & CallOptions>;
+
+/** Work that needs no service: a value, or a tagged failure. */
+type PlainWork<A> = Ok<A> | Err<Tagged>;
 
 /**
- * The handle `withTransaction` gives its body: the queries of a session, run
- * inside the transaction. A {@link Transaction} sends its queries through it.
+ * The queries an {@link Orm} sends, on a connection or inside a transaction:
+ * `query`, `run`, `execute` and `api`, without a decoder. Every client and
+ * session fits it, whatever its layer provided, and so does a transaction's
+ * handle.
+ *
+ * Each is written out rather than named from the SDK, whose forms check a
+ * decoder's or a statement's services against the client's `S`, and so do not
+ * relate across `S`. Written out without them, they do. `execute` takes a
+ * statement whose binding and decoding need no service, as a surqlize query's
+ * statement is: the ORM does not know what services its connection has.
  */
-// biome-ignore lint/suspicious/noExplicitAny: the queries of any connection's transaction; see `AnyConnection`
-export type SurrealTransactionHandle = PromiseQueryable<any>;
+export interface SurrealTransactionHandle extends QueryConnection {
+	readonly run: <
+		const O extends RunOptions & CallOptions = RunOptions & CallOptions,
+	>(
+		name: string,
+		args?: readonly unknown[],
+		options?: WithoutDecoder & Exactly<O, RunOptions>,
+	) => PromiseLike<unknown>;
+	readonly execute: <Args extends readonly unknown[], A, F extends Classifier>(
+		statement: Statement<Args, PlainWork<Bindings>, PlainWork<A>, F>,
+		args: NoInfer<Args>,
+		options?: CallOptions,
+	) => PromiseLike<A>;
+	readonly api: (
+		options?: ApiOptions & { readonly endpoint?: false },
+	) => OrmApi;
+}
+
+/** The custom API endpoints of a connection, as an {@link Orm} invokes them. */
+export interface OrmApi {
+	readonly invoke: <
+		const O extends ApiInvokeFields & CallOptions = ApiInvokeFields,
+	>(
+		path: string,
+		request?: ApiInvokeFields &
+			CallOptions &
+			WithoutDecoder &
+			O &
+			Only<O, ApiInvokeFields & CallOptions>,
+	) => PromiseApiAnswer<O, unknown, never, ApiFailure>;
+}
+
+/**
+ * A connection as an {@link Orm} keeps it: the queries of
+ * {@link SurrealTransactionHandle}, and what only a session does, written out
+ * as they are: live queries (`live`, `liveOf`), batches (`transaction`) and
+ * interactive transactions (`withTransaction`).
+ *
+ * A client over WebSocket fits it, as do one on the embedded engine, one whose
+ * layer provided more than the capabilities, and a session of any of them. A
+ * client over HTTP does not: its `live` is the SDK's `MissingCapability`. So an
+ * entry that takes it needs no `any` and no check of its own of the client's
+ * `S`.
+ */
+export interface AnyConnection extends SurrealTransactionHandle {
+	readonly live: <
+		const O extends LiveOptions & CallOptions = LiveOptions & CallOptions,
+	>(
+		what: Table | RecordId,
+		options?: WithoutDecoder & Exactly<O, LiveOptions> & BufferKeysOf<O>,
+	) => PromiseLike<LiveSubscription<unknown>>;
+	readonly liveOf: <
+		const O extends LiveOfOptions & CallOptions = LiveOfOptions & CallOptions,
+	>(
+		id: LiveQueryId,
+		options?: WithoutDecoder & Exactly<O, LiveOfOptions> & BufferKeysOf<O>,
+	) => PromiseLike<LiveSubscription<unknown>>;
+	readonly transaction: (
+		queries: ReadonlyArray<string | BoundQuery>,
+		options?: BatchOptions & CallOptions,
+	) => PromiseLike<readonly unknown[]>;
+	readonly withTransaction: <A>(
+		body: (tx: SurrealTransactionHandle, signal: AbortSignal) => PromiseLike<A>,
+		options?: TransactionOptions & CallOptions,
+	) => PromiseLike<A>;
+}
 
 /** What an {@link Orm} sends through: a connection, or a transaction's handle. */
 export type SurrealHandle = AnyConnection | SurrealTransactionHandle;
@@ -133,6 +251,11 @@ export type RetryValue = boolean | RetryOptions;
  */
 export type RequestOptions = {
 	readonly signals?: readonly AbortSignal[];
+	/**
+	 * How long to wait, in milliseconds, where `0` waits without limit. A call
+	 * that runs out rejects with a `DOMException` named `TimeoutError`, whose
+	 * `cause` is the SDK's `SurrealTimeoutError`.
+	 */
 	readonly requestTimeout?: number;
 	readonly retry?: RetryValue;
 };
@@ -293,6 +416,16 @@ export function diagnoseSdkError(
 	_connection: SurrealHandle,
 	error: unknown,
 ): unknown {
+	return duplicateInstall(error) ?? error;
+}
+
+/**
+ * The {@link DuplicateSurrealError} for `error`, if it is the failure a
+ * duplicated `surrealdb` install causes, and `undefined` otherwise.
+ */
+export function duplicateInstall(
+	error: unknown,
+): DuplicateSurrealError | undefined {
 	if (
 		error instanceof Error &&
 		EMPTY_SUBJECT.test(error.message) &&
@@ -300,7 +433,7 @@ export function diagnoseSdkError(
 	) {
 		return new DuplicateSurrealError({ cause: error });
 	}
-	return error;
+	return undefined;
 }
 
 /** Await `run`, translating a duplicate-install failure with {@link diagnoseSdkError}. */

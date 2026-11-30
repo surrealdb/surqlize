@@ -76,7 +76,10 @@ export function checkBlocks(blocks: ReadmeBlock[]): BlockResult[] {
 					// Snippets are examples, not lint-clean code: unused locals are fine.
 					noUnusedLocals: false,
 					noUnusedParameters: false,
-					paths: { surqlize: ["../../../src/index.ts"] },
+					paths: {
+						surqlize: ["../../../src/index.ts"],
+						"surqlize/effect": ["../../../src/effect/index.ts"],
+					},
 				},
 				include: ["*.ts"],
 				exclude: [],

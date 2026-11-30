@@ -12,7 +12,7 @@ import {
 	surrealUrl,
 	type TestSurreal,
 } from "../helpers/db";
-import { withTestDb } from "./setup";
+import { ENGINE_LACKS, serverDescribe, withTestDb } from "./setup";
 
 /**
  * The types a rule gives `$session`, and the types the `session::` functions
@@ -61,7 +61,7 @@ function declaredSession(): AbstractType {
 	return captured[__type];
 }
 
-describe.skipIf(!observed)(
+(observed ? serverDescribe(ENGINE_LACKS.signin) : describe.skip)(
 	"$session and the session functions against a live server",
 	() => {
 		const getTestDb = withTestDb({

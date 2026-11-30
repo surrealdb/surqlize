@@ -118,6 +118,26 @@ function endOf(error: unknown): "killed" | "quiet" | "failed" {
 }
 
 /**
+ * How a {@link LiveQuery} is registered (see {@link LiveQuery.plan}): through
+ * the SDK's `live`, on a table with the fields it takes, or by sending its
+ * `LIVE SELECT` and attaching to the id it answers.
+ */
+export type LivePlan =
+	| {
+			readonly managed: {
+				readonly resource: Table;
+				readonly fields: {
+					readonly restart: true;
+					readonly where?: BoundQuery;
+					readonly fetch?: readonly [string, ...string[]];
+					readonly select?: "diff";
+				};
+			};
+			readonly query: undefined;
+	  }
+	| { readonly managed: undefined; readonly query: BoundQuery };
+
+/**
  * A typed wrapper around a SurrealDB live subscription. Obtain one by awaiting a
  * {@link LiveQuery} (e.g. `const sub = await db.live("user")`).
  *
@@ -525,21 +545,55 @@ export class LiveQuery<
 		return new BoundQuery(text, ctx.variables);
 	}
 
+	/**
+	 * How the live query is registered, without registering it: the table and
+	 * the options the SDK's `live` takes, when the SDK can keep it alive across
+	 * reconnects, and the `LIVE SELECT` to send by hand otherwise. The Promise
+	 * API and `surqlize/effect` both register it from this.
+	 */
+	plan(): LivePlan {
+		const resource = this.managedResource;
+		if (!resource) {
+			const ctx = displayContext();
+			const text = this[__display](ctx);
+			return { managed: undefined, query: new BoundQuery(text, ctx.variables) };
+		}
+		const filter = this.managedFilter;
+		const [first, ...rest] = (this._fetch ?? []).map(escapeIdiomPath);
+		return {
+			managed: {
+				resource,
+				fields: {
+					restart: true,
+					...(filter ? { where: filter } : {}),
+					...(first !== undefined ? { fetch: [first, ...rest] as const } : {}),
+					...(this._diff ? { select: "diff" as const } : {}),
+				},
+			},
+			query: undefined,
+		};
+	}
+
+	/**
+	 * A notification's value as the query's type. A `.diff()` query's JSON Patch
+	 * arrays pass through unparsed. Throws a {@link TypeParseError} when the
+	 * value does not fit.
+	 */
+	decodeValue(raw: unknown): V {
+		if (this._diff) return raw as V;
+		return this.entry.parse(raw) as V;
+	}
+
 	/** Register a live query that the SDK keeps alive across reconnects. */
 	private async registerManaged(
-		resource: Table,
+		managed: NonNullable<LivePlan["managed"]>,
 	): Promise<SdkLiveSubscription<unknown>> {
 		const { surreal, request } = this[__ctx].orm;
 		const session = sessionOf(surreal, "live()");
-		const filter = this.managedFilter;
-		const [first, ...rest] = (this._fetch ?? []).map(escapeIdiomPath);
 		try {
-			return await session.live(resource, {
-				restart: true,
+			return await session.live(managed.resource, {
+				...managed.fields,
 				...callOptions(request),
-				...(filter ? { where: filter } : {}),
-				...(first !== undefined ? { fetch: [first, ...rest] as const } : {}),
-				...(this._diff ? { select: "diff" as const } : {}),
 			});
 		} catch (error) {
 			// Surface what the server said, such as "the table does not exist", as
@@ -555,20 +609,15 @@ export class LiveQuery<
 	}
 
 	/** Register the live query by hand and attach to it, without a restart. */
-	private async registerUnmanaged(): Promise<{
+	private async registerUnmanaged(query: BoundQuery): Promise<{
 		inner: SdkLiveSubscription<unknown>;
 		id: LiveQueryId;
 	}> {
-		const ctx = displayContext();
-		const query = this[__display](ctx);
 		const { surreal, request } = this[__ctx].orm;
 		const session = sessionOf(surreal, "live()");
 		const call = callOptions(request);
 
-		const [uuid] = await session.query(query, {
-			bindings: ctx.variables,
-			...call,
-		});
+		const [uuid] = await session.query(query, call);
 		if (!(uuid instanceof Uuid)) {
 			throw new OrmError(
 				`LIVE SELECT answered ${typeof uuid}, not the id of a live query`,
@@ -580,27 +629,19 @@ export class LiveQuery<
 
 	/** Start the live query and resolve to a typed {@link LiveSubscription}. */
 	async execute(): Promise<LiveSubscription<V>> {
-		const resource = this.managedResource;
+		const plan = this.plan();
 		const { surreal } = this[__ctx].orm;
 		const { inner, id } = await withSdkDiagnosis(surreal, async () => {
-			if (!resource) return this.registerUnmanaged();
-			const managed = await this.registerManaged(resource);
+			if (!plan.managed) return this.registerUnmanaged(plan.query);
+			const managed = await this.registerManaged(plan.managed);
 			return { inner: managed, id: await managed.id() };
 		});
 
-		const type = this.entry;
-		const diff = this._diff;
-		const mapValue = (raw: unknown): V => {
-			// DIFF yields JSON Patch arrays — pass them through unparsed.
-			if (diff) return raw as V;
-			return type.parse(raw) as V;
-		};
-
 		return new LiveSubscription<V>(
 			inner,
-			mapValue,
+			(raw) => this.decodeValue(raw),
 			id,
-			resource !== undefined,
+			plan.managed !== undefined,
 			callOptions(this[__ctx].orm.request).signal,
 		);
 	}

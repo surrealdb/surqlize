@@ -19,6 +19,7 @@ import {
 	sendWith,
 	withSdkDiagnosis,
 } from "./request";
+import { type QueryStatement, queryStatement } from "./statement";
 import { parseWritten } from "./write-result";
 
 export type QueryResult<
@@ -151,6 +152,11 @@ export abstract class Query<
 	 * Give up on the query with a `TimeoutError` if the server has not answered
 	 * within `milliseconds`, overriding the connection's `requestTimeout`. Pass
 	 * `0` to wait without limit.
+	 *
+	 * The query then rejects with a `DOMException` named `TimeoutError`, as one
+	 * bounded by `AbortSignal.timeout()` does. Its `cause` is the SDK's
+	 * `SurrealTimeoutError`, whose `sent` says whether the request had reached
+	 * the server.
 	 *
 	 * This is a limit on the *client*. It is not the `TIMEOUT` clause that
 	 * `.timeout()` adds to the statement and the server enforces. The server is
@@ -312,6 +318,34 @@ export abstract class Query<
 			this.parseResult(value),
 		);
 	}
+
+	/**
+	 * Compile this query into a statement of the SDK's protocol, version 1:
+	 * the value with `"~surrealdb/statement": 1`, `text`, `bind`, `decode` and
+	 * `classify`. The SDK's `execute` runs it, and so does
+	 * {@link Orm.execute}, and it answers with this query's own result type:
+	 *
+	 * ```ts
+	 * const adults = db.select("user").where((u) => u.age.gte(18)).statement();
+	 *
+	 * const users = await surreal.execute(adults, []); // the SDK's Promise client
+	 * const same = await db.execute(adults);           // the ORM
+	 * ```
+	 *
+	 * The values of the query are bound when it is built, so the statement
+	 * takes no arguments. Its `decode` parses the answer as `await query`
+	 * does, and fails with a {@link QueryDecodeError} that holds what the
+	 * parse threw. Its `classify` keeps the server's errors as they are, as
+	 * `await query` does, but for the one a duplicated `surrealdb` install
+	 * causes, which is a {@link DuplicateSurrealError}.
+	 *
+	 * As with {@link prepare}, options set with `.signal()`,
+	 * `.requestTimeout()` and `.retry()` are not carried over: they configure
+	 * how this query is sent, and a statement is sent by its caller.
+	 */
+	statement(): QueryStatement<this["type"]> {
+		return this.prepare().statement();
+	}
 }
 
 /**
@@ -331,42 +365,61 @@ export class PreparedQuery<T> extends BoundQueryBase {
 	/** A Standard Schema for the answer of `surreal.query(this)`. */
 	readonly decoder: StandardSchemaV1<unknown, readonly [T]>;
 
+	readonly #parse: (value: unknown) => T;
+
 	constructor(
 		query: string,
 		bindings: Record<string, unknown>,
 		parse: (value: unknown) => T,
 	) {
 		super(query, bindings);
-		this.decoder = {
-			"~standard": {
-				version: 1,
-				vendor: "surqlize",
-				validate(value) {
-					if (!Array.isArray(value) || value.length !== 1) {
-						return {
-							issues: [
-								{
-									message: `Expected one statement's answer, got ${Array.isArray(value) ? value.length : typeof value}`,
-								},
-							],
-						};
-					}
-					try {
-						return { value: [parse(value[0])] as const };
-					} catch (error) {
-						return {
-							issues: [
-								{
-									message:
-										error instanceof Error ? error.message : String(error),
-								},
-							],
-						};
-					}
-				},
-			},
-		};
+		this.#parse = parse;
+		this.decoder = decoderOf((value) => {
+			if (!Array.isArray(value) || value.length !== 1) {
+				throw new Error(
+					`Expected one statement's answer, got ${Array.isArray(value) ? value.length : typeof value}`,
+				);
+			}
+			return [parse(value[0])] as const;
+		});
 	}
+
+	/**
+	 * This query as a statement of the SDK's protocol, version 1, for the
+	 * SDK's `execute`. See {@link Query.statement}.
+	 */
+	statement(): QueryStatement<T> {
+		return queryStatement(this.query, this.bindings, this.#parse);
+	}
+}
+
+/**
+ * A Standard Schema whose output is what `parse` makes of a value, and whose
+ * one issue is what `parse` threw. The SDK takes it as a call's `decoder`, and
+ * fails the call with its `SurrealDecodeError` when `parse` throws.
+ */
+export function decoderOf<T>(
+	parse: (value: unknown) => T,
+): StandardSchemaV1<unknown, T> {
+	return {
+		"~standard": {
+			version: 1,
+			vendor: "surqlize",
+			validate(value) {
+				try {
+					return { value: parse(value) };
+				} catch (error) {
+					return {
+						issues: [
+							{
+								message: error instanceof Error ? error.message : String(error),
+							},
+						],
+					};
+				}
+			},
+		},
+	};
 }
 
 type Then<Q extends { type: unknown }> = <

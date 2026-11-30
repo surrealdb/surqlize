@@ -9,7 +9,10 @@ import {
 	rollback,
 } from "../../src/migrator/migrate";
 import { access } from "../../src/schema/ddl/entities";
-import { withTestDb } from "./setup";
+import { atLeast, serverVersion } from "../helpers/db";
+import { SURREALDB_4_CHANGED, testUnless, withTestDb } from "./setup";
+
+const surreal4 = atLeast(await serverVersion(), 4, 0);
 
 /** The answer of `INFO FOR TABLE`, as far as these tests read it. */
 const TableInfo = Schema.Tuple([
@@ -128,28 +131,31 @@ describe("Applying and reversing migrations", () => {
 		);
 	});
 
-	test("a rename round-trips through migrate and rollback", async () => {
-		await migrate(db().surreal, [table("account", { username: t.string() })]);
-		await db().surreal.query("CREATE account:1 SET username = 'alice';");
+	testUnless(surreal4, SURREALDB_4_CHANGED.fieldChange)(
+		"a rename round-trips through migrate and rollback",
+		async () => {
+			await migrate(db().surreal, [table("account", { username: t.string() })]);
+			await db().surreal.query("CREATE account:1 SET username = 'alice';");
 
-		await migrate(db().surreal, [
-			table("account", { displayName: t.string().was("username") }),
-		]);
+			await migrate(db().surreal, [
+				table("account", { displayName: t.string().was("username") }),
+			]);
 
-		const [renamed] = await db().surreal.query(
-			"SELECT displayName FROM account;",
-			{ decoder: DisplayNames },
-		);
-		expect(renamed[0]?.displayName).toBe("alice");
+			const [renamed] = await db().surreal.query(
+				"SELECT displayName FROM account;",
+				{ decoder: DisplayNames },
+			);
+			expect(renamed[0]?.displayName).toBe("alice");
 
-		await rollback(db().surreal);
+			await rollback(db().surreal);
 
-		const [restored] = await db().surreal.query(
-			"SELECT username FROM account;",
-			{ decoder: Usernames },
-		);
-		expect(restored[0]?.username).toBe("alice");
-	});
+			const [restored] = await db().surreal.query(
+				"SELECT username FROM account;",
+				{ decoder: Usernames },
+			);
+			expect(restored[0]?.username).toBe("alice");
+		},
+	);
 });
 
 describe("Access keys", () => {

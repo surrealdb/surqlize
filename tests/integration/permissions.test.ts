@@ -18,7 +18,7 @@ import type { Definition } from "../../src/cli/schema";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
 import { surrealUrl, type TestSurreal } from "../helpers/db";
-import { withTestDb } from "./setup";
+import { ENGINE_LACKS, serverDescribe, withTestDb } from "./setup";
 
 const user = table("user", {
 	email: t.string(),
@@ -78,7 +78,7 @@ const Secrets = Schema.Tuple([
 	Schema.Array(Schema.Struct({ secret: Schema.optional(Schema.String) })),
 ]);
 
-describe("Typed permissions (integration)", () => {
+serverDescribe(ENGINE_LACKS.signin)("Typed permissions (integration)", () => {
 	const getTestDb = withTestDb({ perTest: true });
 	const sessions: TestSurreal[] = [];
 

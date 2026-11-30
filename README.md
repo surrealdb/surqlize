@@ -38,17 +38,11 @@ A type-safe TypeScript ORM for SurrealDB that provides full type inference, a fl
 
 ## surqlize 1.0 alpha
 
-This branch is an alpha of surqlize 1.0. It is a proposal on a fork, not a SurrealDB release. It runs on the `surrealdb` 3.0 client, version `3.0.0-alpha.2`, which is not on npm yet. Bun and pnpm can install that client from the fork's package ref, and surqlize itself from this repository's tag:
+This branch is an alpha of surqlize 1.0. It is a proposal on a fork, not a SurrealDB release. It runs on the `surrealdb` 3.0 client, version `3.0.0-alpha.2`, which is not on npm yet. Bun and pnpm install that client, and surqlize itself, from git: see [Installation](#installation).
 
-```bash
-bun add surqlize@github:benpsnyder/surqlize#v1.0.0-alpha.0 surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2 effect
-# or
-pnpm add surqlize@github:benpsnyder/surqlize#v1.0.0-alpha.0 surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2 effect
-```
+What changed for you, coming from surqlize on `surrealdb` 2.x (each change, with a before and after, is in [`MIGRATING.md`](MIGRATING.md)):
 
-What changed for you, coming from surqlize on `surrealdb` 2.x:
-
-- **The client.** `orm()` takes the `SurrealClient` that `SurrealClient.connect()` from `surrealdb/promise` gives over WebSocket, or a session from its `newSession()` or a session's `fork()`, where it took a 2.x `Surreal` or `SurrealSession`.
+- **The client.** `orm()` takes the `SurrealClient` that `SurrealClient.connect()` from `surrealdb/promise` gives over WebSocket or [on the embedded engine](#on-the-embedded-engine), or a session from its `newSession()` or a session's `fork()`, where it took a 2.x `Surreal` or `SurrealSession`.
 - **Results typed by a decoder.** surqlize's queries are typed as before, but a call you make on the client itself answers `unknown` unless you give it a `decoder`, and any `t.*` type is one.
 - **The error names.** The SDK's errors now carry a `Surreal` prefix, such as `SurrealUnsuccessfulApiError`, `SurrealTimeoutError` and `SurrealNotFoundError`, and `isRetryableConflict` is now `isTransactionConflict`.
 
@@ -61,6 +55,7 @@ The query builder and the schema work as they did. Three things differ, each in 
 - **Fluent query builder** - Chain `.select()`, `.where()`, `.return()` with full type safety
 - **Complete CRUD operations** - SELECT, CREATE, UPDATE, DELETE, and UPSERT queries
 - **Live queries** - Real-time `LIVE SELECT` subscriptions with typed notifications that survive reconnects
+- **Effect** - `surqlize/effect` runs the same queries as `Effect`s and live queries as `Stream`s, on the SDK's Effect API ([Effect](#effect))
 - **Cancellation, timeouts and retries** - Abort queries with an `AbortSignal`, bound them with a request timeout, and retry them on transaction conflicts
 - **Graph relationships** - First-class support for edges and graph traversal
 - **Runtime validation** - Opt in to checking written data against the schema before it is sent, with every failing field reported
@@ -71,11 +66,68 @@ The query builder and the schema work as they did. Three things differ, each in 
 
 ## Installation
 
+surqlize 1.0 and the `surrealdb` 3.0 SDK are not on npm. Each installs from git, from a package ref: a tag whose commit holds only the built package, with no scripts and no development dependencies. Neither needs a build step or a build allowance.
+
+| Package | From |
+| --- | --- |
+| `surqlize` | `github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1` |
+| `surrealdb` | `github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2` |
+| `effect` | npm, `^4.1.7` |
+| `@surrealdb/node`, the embedded engine, if you use it | `github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b` |
+| `@surrealdb/node-native`, the engine's native addon | npm, `^4.0.0` |
+
+### Bun
+
 ```bash
-bun add surqlize
-# or
-npm install surqlize
+bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1 \
+  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2 \
+  effect@^4.1.7
+
+# The embedded engine, if you use it
+bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b \
+  @surrealdb/node-native@^4.0.0
 ```
+
+None of these packages runs a script when it is installed, so none needs a `trustedDependencies` entry; `bun pm untrusted` lists none.
+
+### A pnpm workspace
+
+Name the refs once, in a named catalog in `pnpm-workspace.yaml`:
+
+```yaml
+packages:
+  - app
+
+catalogs:
+  surreal:
+    surqlize: github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1
+    surrealdb: github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2
+    effect: ^4.1.7
+    "@surrealdb/node": github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b
+    "@surrealdb/node-native": ^4.0.0
+```
+
+and take them from it in each project's `package.json`:
+
+```json
+{
+  "dependencies": {
+    "surqlize": "catalog:surreal",
+    "surrealdb": "catalog:surreal",
+    "effect": "catalog:surreal",
+    "@surrealdb/node": "catalog:surreal",
+    "@surrealdb/node-native": "catalog:surreal"
+  }
+}
+```
+
+Then `pnpm install`. None of these packages needs an `allowBuilds` entry.
+
+### Building from source
+
+A branch or commit of this repository, rather than its package ref, builds `dist/` with its `prepare` script when it is installed, so it needs a build allowance: Bun blocks the script unless `surqlize` is in `trustedDependencies`, and pnpm refuses the install (`ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`) unless `surqlize` is in `allowBuilds`.
+
+A package ref is made from a commit with `bun run package-ref <commit> [--tag <name>]`: from a clean clone at that commit it installs, builds, and packs surqlize with `bun pm pack --ignore-scripts`, then writes a commit with no parent whose tree is exactly the packed package. With `--tag` it tags that commit `surqlize-<version>`, or `surqlize-<version>-<12 hex digits of the commit>` for a commit not yet released; it refuses a tag that exists here or on `origin`, and it never pushes.
 
 ### Requirements
 
@@ -146,6 +198,64 @@ type Result = t.infer<typeof query>;
 ```
 
 `SurrealClient.connect()` resolves once the connection is open and signed in. The address is typed by its scheme, so a URL read from configuration goes through the SDK's `isWebSocketUrl()` first. Close the client with `surreal.close()`, or declare it with `await using`. The examples below call this client `surreal`, and an ORM over it `db`.
+
+### On the embedded engine
+
+`@surrealdb/node` runs SurrealDB inside your process, in Node.js 22.19 or later, Bun or Deno, with no server. In the 3.0 client an engine is a transport layer: put `Surreal.layer` on `NodeEngine.layer({ storage })` and connect that layer. `@surrealdb/node-native` is the engine itself; 4.0.1 embeds SurrealDB 4.0.1, and installs its platform's build with no build step.
+
+```bash
+bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b @surrealdb/node-native@4.0.1
+```
+
+```typescript
+import { NodeEngine } from "@surrealdb/node";
+import { Layer } from "effect";
+import { Database, Namespace, Surreal } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+import { orm, t, table } from "surqlize";
+
+const user = table("user", { name: t.string(), age: t.number() });
+
+// In memory, or on disk: "surrealkv://path/to/data" or "rocksdb://path/to/data"
+const surreal = await SurrealClient.connect(
+  Surreal.layer({
+    namespace: Namespace("app"),
+    database: Database("main"),
+  }).pipe(Layer.provideMerge(NodeEngine.layer({ storage: "memory" }))),
+);
+
+const db = orm(surreal, user);
+await db.create("user", "ada").set({ name: "Ada", age: 36 });
+const adults = await db.select("user").where((user) => user.age.gte(18));
+
+await surreal.close();
+```
+
+An engine has no users, so the client signs in as no one and may do anything. It has live queries, sessions and transactions, and no HTTP endpoints, so [`db.api()`](#custom-functions-and-api-endpoints) has nothing to call. Each engine in memory is a database of its own. Closing the client closes the engine, and a directory it stored in can then be opened again. Three behaviours of SurrealDB 4.0 are not handled yet: a migration that changes a field of a `SCHEMAFULL` table with rows needs `MIGRATE EXISTING ROWS`, `.split()` on a field the projection renames is refused, and split rows ordered through a hoisted alias come back in another order.
+
+### Connecting to a new namespace and database
+
+Two things about connecting with the 3.0 client, until the SDK changes them:
+
+- **The namespace and database given to `connect` should already exist.** `connect` resolves either way, and when they do not, a query that reads or writes a table may be refused with `SurrealNotFoundError`, depending on the server.
+- **Give `connect` your credentials as `auth`.** A client that connects without them, and signs in afterwards, logs `a session was restored unauthenticated after a reconnect` on its first connection, though nothing reconnected.
+
+So on a server where they may not exist yet, connect with `auth` alone, then define the namespace and database and select them with `use()`:
+
+```typescript
+import { Redacted } from "effect";
+import { Database, Namespace } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+
+const surreal = await SurrealClient.connect("ws://localhost:8000", {
+  auth: () => ({ username: "root", password: Redacted.make("root") }),
+});
+
+await surreal.query("DEFINE NAMESPACE IF NOT EXISTS app;");
+await surreal.use({ namespace: Namespace("app") });
+await surreal.query("DEFINE DATABASE IF NOT EXISTS main;");
+await surreal.use({ namespace: Namespace("app"), database: Database("main") });
+```
 
 ## Schema definition
 
@@ -1083,6 +1193,22 @@ const people = await surreal.select(new Table("person"), {
 }); // { name: string }[]
 ```
 
+### A query as a statement of the SDK
+
+`.statement()` turns a query, or a prepared one, into a statement of the SDK's protocol, version 1: the value with `"~surrealdb/statement": 1`, `text`, `bind`, `decode` and `classify`. The SDK's `execute` runs it, as it runs a statement from any other producer, and answers with the query's own result type. `db.execute(statement, ...args)` runs one on the ORM's connection, with its signals:
+
+```ts
+const adults = db
+  .select("user")
+  .where((u) => u.age.gte(18))
+  .statement();
+
+const viaSdk = await surreal.execute(adults, []); // the SDK's Promise client
+const viaOrm = await db.execute(adults); // typed as `await` of the query is
+```
+
+The query's values are bound when it is built, so its statement takes no arguments. `decode` parses the answer as `await` does, and fails with a `QueryDecodeError` whose `cause` is what the parse threw. `classify` keeps a server failure as `await` reports it, but for the one a duplicated `surrealdb` install causes, which becomes a `DuplicateSurrealError`. As with `.prepare()`, `.signal()`, `.requestTimeout()` and `.retry()` are not carried over.
+
 ## Batch
 
 Execute multiple queries as a single atomic operation in one round-trip. No intermediate results are available — all queries succeed or all fail together.
@@ -1292,6 +1418,161 @@ names.isManaged; // false
 ```
 
 > The table must exist before subscribing (define it up front, e.g. with `DEFINE TABLE`).
+
+## Effect
+
+`surqlize/effect` runs surqlize on the SDK's Effect API (`surrealdb`) instead of its Promise facade. The builders are the same, `db.select()`, `db.create()`, `db.live()` and the rest, and so are the types they infer and the way answers are decoded. What differs is how a query runs: `db.execute(query)` is an `Effect` that needs the SDK's `Surreal` service, and a live query is a `Stream`. Its `orm()` takes the schemas and no client: the client is a layer you provide.
+
+```typescript
+import { Effect, Redacted } from "effect";
+import { Auth, Database, Namespace, Surreal } from "surrealdb";
+
+// The client, as a layer of the SDK: connected when an Effect that needs it runs
+const layer = Surreal.layerWebSocket("ws://localhost:8000", {
+  namespace: Namespace("app"),
+  database: Database("main"),
+  auth: Auth.provider(
+    Effect.succeed({ username: "root", password: Redacted.make("root") }),
+  ),
+});
+```
+
+The examples below provide that `layer`.
+
+### Queries and batches
+
+```typescript run
+import { Effect } from "effect";
+import { t, table } from "surqlize";
+import { orm } from "surqlize/effect";
+
+const member = table("member", { name: t.string(), age: t.number() });
+const db = orm(member);
+
+// Effect<{ id: RecordId<"member">; name: string; age: number }[], QueryFailure, Surreal>
+const adults = db.execute(db.select("member").where((m) => m.age.gte(18)));
+
+const program = Effect.gen(function* () {
+  yield* db.execute(db.create("member", "ada").content({ name: "Ada", age: 36 }));
+  // One request, wrapped in BEGIN and COMMIT: one answer per query
+  const [created, everyone] = yield* db.batch(
+    db.create("member", "kit").content({ name: "Kit", age: 9 }),
+    db.select("member"),
+  );
+  const names = (yield* adults).map((m) => m.name);
+  return { created, everyone, names };
+});
+
+const { names } = await Effect.runPromise(program.pipe(Effect.provide(layer)));
+if (names.join() !== "Ada") throw new Error(`expected Ada, got ${names}`);
+```
+
+A query fails with the SDK's tagged errors (`SurrealAlreadyExistsError`, `SurrealDecodeError` when an answer does not fit the query's type, and the rest of its `CallFailure`) and with surqlize's own, `ValidationError` and `OrmError`, which are tagged too. `Effect.catchTag` handles each:
+
+```typescript run
+import { Effect } from "effect";
+import { t, table } from "surqlize";
+import { orm } from "surqlize/effect";
+
+const member = table("member", { name: t.string(), age: t.number() });
+const db = orm(member).validated();
+
+const again = db
+  .execute(db.create("member", "ada").content({ name: "Ada", age: 36 }))
+  .pipe(
+    Effect.as("created"),
+    Effect.catchTag("SurrealAlreadyExistsError", () => Effect.succeed("exists")),
+    Effect.catchTag("ValidationError", (error) => Effect.succeed(error.message)),
+  );
+
+const outcome = await Effect.runPromise(again.pipe(Effect.provide(layer)));
+if (outcome !== "exists") throw new Error(`expected exists, got ${outcome}`);
+```
+
+An awaited builder of this `orm()` is refused: run it with `db.execute()`. A builder's `.signal()`, `.requestTimeout()` and `.retry()` are the Promise API's; in Effect, interrupt the fiber, pipe the call to `Surreal.withRequestTimeout()`, and use `Effect.retry`.
+
+### Transactions
+
+`db.transaction(body)` runs `body` in an interactive transaction, which commits when the body succeeds and is cancelled when it fails. The body is given the SDK's handle of the transaction: run a query on it with `db.execute(query, tx)`. Such a query needs that transaction, so it cannot run outside it. The transaction needs `Capability.Transactions`, which a WebSocket client has and an HTTP one does not: over `Surreal.layerHttp()` it does not compile.
+
+```typescript run
+import { Effect } from "effect";
+import { t, table } from "surqlize";
+import { orm } from "surqlize/effect";
+
+const account = table("account", { balance: t.number() });
+const db = orm(account);
+
+// Effect<number, QueryFailure | TransactionFailure | "overdrawn", Surreal | Capability.Transactions>
+const withdraw = db.transaction((tx) =>
+  Effect.gen(function* () {
+    yield* db.execute(db.upsert("account", "a").content({ balance: 10 }), tx);
+    const [row] = yield* db.execute(db.update("account", "a").set({ balance: 4 }), tx);
+    if (row === undefined || row.balance < 0) return yield* Effect.fail("overdrawn" as const);
+    return row.balance;
+  }),
+);
+
+const balance = await Effect.runPromise(withdraw.pipe(Effect.provide(layer)));
+if (balance !== 4) throw new Error(`expected 4, got ${balance}`);
+```
+
+### Live queries as a `Stream`
+
+`db.changes(db.live(...))` is a `Stream` of the live query's events, each value decoded by the query's type. Running the stream registers the query; ending or interrupting it kills it. It needs `Capability.Live`, which an HTTP client does not have.
+
+```typescript run
+import { Effect, Fiber, Stream } from "effect";
+import { t, table } from "surqlize";
+import { orm } from "surqlize/effect";
+
+const member = table("member", { name: t.string(), age: t.number() });
+const db = orm(member);
+
+const firstAdult = Effect.gen(function* () {
+  const watching = yield* db
+    .changes(db.live("member").where((m) => m.age.gte(18)))
+    .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+  yield* Effect.sleep("200 millis"); // let the live query register
+  yield* db.execute(db.create("member").content({ name: "Grace", age: 85 }));
+  return yield* Fiber.join(watching);
+});
+
+const [event] = await Effect.runPromise(firstAdult.pipe(Effect.provide(layer)));
+if (event?.action !== "CREATE" || event.value.name !== "Grace") {
+  throw new Error("expected Grace to be created");
+}
+```
+
+### The store's changes as a `Stream`
+
+The [reactive store](#reactive-store) runs on the Promise API. `makeStore(db)` makes one on the program's own client, the `Surreal` service the layer provides, and disposes of it when its scope ends. `storeChanges(query)` gives a query of a store as a `Stream` of snapshots: the snapshot now, then each new one. Running the stream subscribes to the query, and ending it lets go. A store needs live queries and transactions, which an HTTP client does not have.
+
+```typescript run
+import { Effect, Stream } from "effect";
+import { t, table } from "surqlize";
+import { makeStore, orm, storeChanges } from "surqlize/effect";
+
+const member = table("member", { name: t.string(), age: t.number() });
+const db = orm(member);
+
+// The first snapshot of the store's "member" query that has the rows
+const firstLoad = Effect.scoped(
+  Effect.gen(function* () {
+    const store = yield* makeStore(db);
+    return yield* storeChanges(store.query("member")).pipe(
+      Stream.filter((snapshot) => snapshot.status === "success"),
+      Stream.take(1),
+      Stream.runCollect,
+    );
+  }),
+);
+
+const [loaded] = await Effect.runPromise(firstLoad.pipe(Effect.provide(layer)));
+if (loaded?.status !== "success" || loaded.data.length === 0) {
+  throw new Error("expected the members");
+}
+```
 
 ## Generating the database schema
 
@@ -2140,7 +2421,7 @@ Every query, and every [batch](#batch), can be configured with how long and how 
 // Stop waiting when the signal aborts: the promise rejects with its reason
 await db.select("report").signal(AbortSignal.timeout(2_000));
 
-// Give up with a SurrealTimeoutError after 5s (0 waits without limit)
+// Give up with a TimeoutError after 5s (0 waits without limit)
 await db.select("report").requestTimeout(5_000);
 
 // Re-send the query if it fails because of a transaction conflict
@@ -2148,6 +2429,21 @@ await db.update("counter", "visits").set({ n: { "+=": 1 } }).retry();
 ```
 
 Like the other builder methods, they return a new query and leave the original untouched, and signals combine: calling `.signal()` twice abandons the query when either aborts.
+
+A query or batch that runs out of its `.requestTimeout()` rejects with a `DOMException` named `TimeoutError`, as one bounded by `AbortSignal.timeout()` does. Its `cause` is the SDK's `SurrealTimeoutError`, whose `sent` says whether the request had reached the server. A timeout of the connection's own limit, which `.requestTimeout()` did not set, rejects with the SDK's `SurrealTimeoutError` itself.
+
+```typescript
+import { SurrealTimeoutError } from "surrealdb";
+
+try {
+  await db.select("report").requestTimeout(5_000);
+} catch (error) {
+  if (error instanceof DOMException && error.name === "TimeoutError") {
+    const sent = error.cause instanceof SurrealTimeoutError && error.cause.sent;
+    // `sent`: the server may still run the query
+  }
+}
+```
 
 > **Aborting means "stop waiting", and nothing more.** The server is not told, and may carry on. A write that was already sent may or may not have been applied. This holds for `.signal()` and for `.requestTimeout()`, which is not the same thing as the `TIMEOUT` clause above.
 
@@ -2769,6 +3065,7 @@ bun run examples/demo.ts
 bun run test:unit          # Unit tests
 bun run test:readme        # Type-check the TypeScript examples in this README
 bun run test:integration   # Integration tests (requires SurrealDB)
+bun run test:engine        # Integration tests on the embedded engine, no server
 bun run type-check         # TypeScript type checking
 bun run bench              # Query construction benchmarks
 
@@ -2782,6 +3079,13 @@ bun run qau  # Auto-fix with unsafe changes
 A block marked `typescript illustrative` is a fragment and is not compiled. A block
 marked `typescript known-bug` must fail to compile: once it compiles, the test fails
 so that the marker is removed.
+
+`test:integration` runs against the server at `SURREAL_URL` (default
+`ws://localhost:8000`, signed in as `root`/`root`). `test:engine` runs the same
+suite with `SURQLIZE_TARGET=engine`: each test's client is a fresh embedded
+engine in memory. A test that needs what an engine lacks (an address to drop
+the connection at, a second connection to the same database, a network sign-in,
+or a server for the CLI) is skipped there, and its name says why.
 
 ## Contributing
 

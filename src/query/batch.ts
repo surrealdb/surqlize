@@ -81,6 +81,9 @@ export class BatchQuery<Q extends Query<any, any>[]> {
 	 * within `milliseconds` (per attempt, when retrying), overriding the
 	 * connection's `requestTimeout`. Pass `0` to wait without limit. As for
 	 * {@link BatchQuery.signal}, the batch may or may not have been committed.
+	 *
+	 * The batch then rejects with a `DOMException` named `TimeoutError`, whose
+	 * `cause` is the SDK's `SurrealTimeoutError`, as a query does.
 	 */
 	requestTimeout(milliseconds: number): BatchQuery<Q> {
 		return this.withOptions({ ...this.options, requestTimeout: milliseconds });
@@ -99,31 +102,47 @@ export class BatchQuery<Q extends Query<any, any>[]> {
 		return this.withOptions({ ...this.options, retry: options });
 	}
 
-	async execute(): Promise<BatchResult<Q>> {
+	/**
+	 * What the batch sends and how its answers are read, without sending it:
+	 * the one query of its statements, or `undefined` for an empty batch, and
+	 * the parser of each statement's answer. It checks the input of each query
+	 * first, and throws as `execute` does. `surqlize/effect` sends it too.
+	 */
+	prepare(): {
+		readonly query: BoundQuery | undefined;
+		readonly parse: (index: number, value: unknown) => unknown;
+		readonly size: number;
+	} {
 		for (const q of this.queries) q.assertInput();
 		const ctx = displayContext();
 		const statements = this.statements(ctx);
+		return {
+			query:
+				statements.length === 0
+					? undefined
+					: new BoundQuery(statements.join("; "), ctx.variables),
+			parse: (index, value) => this.queries[index]!.parseResult(value),
+			size: statements.length,
+		};
+	}
+
+	async execute(): Promise<BatchResult<Q>> {
+		const { query, parse } = this.prepare();
 		const connection = sessionOf(this.surreal, "batch()");
 		// The SDK wraps the statements in BEGIN/COMMIT itself and resolves to one
 		// result per statement — and each query here is exactly one statement. An
 		// empty batch sends nothing, but an aborted signal still rejects it, as it
 		// would a batch that had something to send.
-		if (statements.length === 0)
-			callOptions(this.options).signal?.throwIfAborted();
+		if (query === undefined) callOptions(this.options).signal?.throwIfAborted();
 		const results =
-			statements.length === 0
+			query === undefined
 				? []
 				: await withSdkDiagnosis(connection, () =>
 						sendWith(this.options, (call) =>
-							connection.transaction(
-								[new BoundQuery(statements.join("; "), ctx.variables)],
-								call,
-							),
+							connection.transaction([query], call),
 						),
 					);
-		return results.map((result, i) => {
-			return this.queries[i]!.parseResult(result);
-		}) as BatchResult<Q>;
+		return results.map((result, i) => parse(i, result)) as BatchResult<Q>;
 	}
 
 	// biome-ignore lint/suspicious/noThenProperty: intentional for Promise-like behavior

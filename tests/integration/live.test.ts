@@ -9,7 +9,7 @@ import {
 } from "../../src";
 import { connectSurreal, surrealUrl, type TestSurreal } from "../helpers/db";
 import { startProxy } from "../helpers/proxy";
-import { withTestDb } from "./setup";
+import { ENGINE_LACKS, serverDescribe, withTestDb } from "./setup";
 
 /**
  * Narrow a notification to a record change.
@@ -367,7 +367,7 @@ describe("Live query integration tests", () => {
 		}, 15_000);
 	});
 
-	describe("reconnecting", () => {
+	serverDescribe(ENGINE_LACKS.address)("reconnecting", () => {
 		/** A schema for a client that talks to the server through a proxy. */
 		const account = table("user", { name: t.string(), age: t.number() });
 

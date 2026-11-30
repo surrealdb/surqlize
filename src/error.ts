@@ -1,4 +1,17 @@
-export class OrmError extends Error {}
+/** The tags of Surqlize's own errors: the `_tag` that `Effect.catchTag` reads. */
+export type OrmErrorTag =
+	| "OrmError"
+	| "ValidationError"
+	| "DuplicateSurrealError"
+	| "QueryDecodeError";
+
+/**
+ * The base of Surqlize's own errors. Each is tagged, so that in
+ * `surqlize/effect` it is handled with `Effect.catchTag` as the SDK's are.
+ */
+export class OrmError extends Error {
+	readonly _tag: OrmErrorTag = "OrmError";
+}
 
 /** One failed check found while validating data against a schema. */
 export type ValidationIssue = {
@@ -18,6 +31,8 @@ export type ValidationIssue = {
  * failing field in {@link ValidationError.issues}.
  */
 export class ValidationError extends OrmError {
+	override readonly _tag = "ValidationError" as const;
+
 	constructor(
 		readonly issues: readonly ValidationIssue[],
 		readonly table?: string,
@@ -42,6 +57,9 @@ export class ValidationError extends OrmError {
  * rejection is kept as `cause`.
  */
 export class DuplicateSurrealError extends OrmError {
+	/** Its tag, as a statement's `classify` gives it to the SDK. */
+	override readonly _tag = "DuplicateSurrealError" as const;
+
 	constructor(options?: { cause?: unknown }) {
 		super(
 			[

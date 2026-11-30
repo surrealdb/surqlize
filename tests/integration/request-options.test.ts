@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { SurrealTimeoutError } from "surrealdb";
 import { orm, sleep, t, table } from "../../src";
 import { withTestDb } from "./setup";
 
@@ -115,7 +116,30 @@ describe("Request options integration tests", () => {
 					(e: unknown) => e,
 				);
 
-			expect((error as Error).name).toBe("TimeoutError");
+			expect(error).toBeInstanceOf(DOMException);
+			expect((error as DOMException).name).toBe("TimeoutError");
+			const cause = (error as DOMException & { cause: unknown }).cause;
+			expect(cause).toBeInstanceOf(SurrealTimeoutError);
+			expect((cause as SurrealTimeoutError).sent).toBe(true);
+		}, 15_000);
+
+		test("a batch that runs out gives up the same way", async () => {
+			const { surreal } = getTestDb();
+			const db = withSlow(surreal);
+
+			const error = await db
+				.batch(slowQuery(db))
+				.requestTimeout(50)
+				.then(
+					() => undefined,
+					(e: unknown) => e,
+				);
+
+			expect(error).toBeInstanceOf(DOMException);
+			expect((error as DOMException).name).toBe("TimeoutError");
+			expect((error as { cause: unknown }).cause).toBeInstanceOf(
+				SurrealTimeoutError,
+			);
 		}, 15_000);
 
 		test("is the client's limit, distinct from the server-side TIMEOUT clause", () => {

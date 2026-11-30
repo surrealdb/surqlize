@@ -1,6 +1,6 @@
 import { RecordId } from "surrealdb";
 import { OrmError } from "../error";
-import type { AnyConnection } from "../query/request";
+import type { QueryConnection } from "../query/request";
 import type { DefinableSchema } from "../schema/ddl/define";
 import type { DatabaseEntity } from "../schema/ddl/entities";
 import { type Diff, type DiffOptions, diff } from "./diff";
@@ -37,7 +37,7 @@ export interface MigrationPlan extends Diff {
  * @param options - How to treat undeclared tables and fields
  */
 export async function plan(
-	surreal: AnyConnection,
+	surreal: QueryConnection,
 	schemas: (DefinableSchema | DatabaseEntity)[],
 	options: DiffOptions = {},
 ): Promise<MigrationPlan> {
@@ -60,7 +60,7 @@ export async function plan(
  * @returns The migration that was recorded, or null when nothing needed doing
  */
 export async function migrate(
-	surreal: AnyConnection,
+	surreal: QueryConnection,
 	schemas: (DefinableSchema | DatabaseEntity)[],
 	options: DiffOptions = {},
 ): Promise<AppliedMigration | null> {
@@ -84,7 +84,7 @@ export async function migrate(
  * @returns The migration that was undone, or null when there is no history
  */
 export async function rollback(
-	surreal: AnyConnection,
+	surreal: QueryConnection,
 ): Promise<AppliedMigration | null> {
 	const history = await applied(surreal);
 	const last = history.at(-1);
@@ -106,7 +106,7 @@ export async function rollback(
  * @param surreal - A session pointed at the target namespace and database
  */
 export async function applied(
-	surreal: AnyConnection,
+	surreal: QueryConnection,
 ): Promise<AppliedMigration[]> {
 	await ensureMigrationsTable(surreal);
 
@@ -139,7 +139,7 @@ export function checksum(statements: string[]): string {
 }
 
 /** Create the migrations table if it is not there yet. */
-async function ensureMigrationsTable(surreal: AnyConnection): Promise<void> {
+async function ensureMigrationsTable(surreal: QueryConnection): Promise<void> {
 	await surreal.query(
 		`DEFINE TABLE IF NOT EXISTS ${MIGRATIONS_TABLE} SCHEMALESS;`,
 	);
@@ -147,7 +147,7 @@ async function ensureMigrationsTable(surreal: AnyConnection): Promise<void> {
 
 /** Write a migration into the history. */
 async function record(
-	surreal: AnyConnection,
+	surreal: QueryConnection,
 	pending: MigrationPlan,
 ): Promise<AppliedMigration> {
 	const migration: Omit<AppliedMigration, "id"> = {

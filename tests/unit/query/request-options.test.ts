@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { SurrealQueryError } from "surrealdb";
+import { SurrealQueryError, SurrealTimeoutError } from "surrealdb";
 import {
 	orm,
 	type SurrealConnection,
@@ -160,6 +160,33 @@ describe("Query request options", () => {
 
 		await configured;
 		expect(calls[1]).toEqual({ signal, requestTimeout: 99 });
+	});
+
+	test("a call that runs out of .requestTimeout() is a DOMException TimeoutError, the SDK's error its cause", async () => {
+		const sdkError = new SurrealTimeoutError({ sent: true });
+		const { surreal } = mockSurreal(() => sdkError);
+		const db = orm(surreal, user);
+
+		const error = await db
+			.select("user")
+			.requestTimeout(50)
+			.then(
+				() => undefined,
+				(e: unknown) => e,
+			);
+
+		expect(error).toBeInstanceOf(DOMException);
+		expect((error as DOMException).name).toBe("TimeoutError");
+		expect((error as DOMException).message).toContain("50ms");
+		expect((error as { cause: unknown }).cause).toBe(sdkError);
+	});
+
+	test("a timeout of the connection's own limit comes back as the SDK's error", async () => {
+		const sdkError = new SurrealTimeoutError({ sent: false });
+		const { surreal } = mockSurreal(() => sdkError);
+		const db = orm(surreal, user);
+
+		await expect(db.select("user").execute()).rejects.toBe(sdkError);
 	});
 
 	test("options do not change the rendered SurrealQL", () => {

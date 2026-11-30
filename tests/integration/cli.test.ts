@@ -7,6 +7,7 @@ import { Schedule, Schema } from "effect";
 import { Database, isWebSocketUrl, Namespace } from "surrealdb";
 import { SurrealClient } from "surrealdb/promise";
 import { rootCredentials } from "../helpers/db";
+import { ENGINE_LACKS, serverDescribe } from "./setup";
 
 /**
  * The `surqlize` binary, driven as a user drives it.
@@ -136,7 +137,7 @@ describe("Commands that need no database", () => {
 	});
 });
 
-describe("Typed permissions", () => {
+serverDescribe(ENGINE_LACKS.cli)("Typed permissions", () => {
 	test("a plan after a migration finds nothing to do", async () => {
 		await writeFile(
 			join(dir, "guarded.ts"),
@@ -190,7 +191,7 @@ export { user };
 	});
 });
 
-describe("The migration lifecycle", () => {
+serverDescribe(ENGINE_LACKS.cli)("The migration lifecycle", () => {
 	test("plan shows the statements without applying them", async () => {
 		const run = await sur("plan");
 
@@ -274,7 +275,7 @@ describe("The migration lifecycle", () => {
 	}, 20_000);
 });
 
-describe("Access keys", () => {
+serverDescribe(ENGINE_LACKS.cli)("Access keys", () => {
 	const KEY = "cli-signing-key-9120";
 
 	test("plan and migrate never print the key", async () => {
@@ -371,7 +372,7 @@ describe("init", () => {
  * lands on that one and not the default. Two servers is the only way to tell
  * the difference between selecting an environment and merely reporting one.
  */
-describe("Named environments", () => {
+serverDescribe(ENGINE_LACKS.cli)("Named environments", () => {
 	const SECOND_PORT = 18098;
 	const second = `ws://127.0.0.1:${SECOND_PORT}`;
 
