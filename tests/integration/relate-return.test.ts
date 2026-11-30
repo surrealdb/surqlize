@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, type Surreal } from "surrealdb";
+import { Schema } from "effect";
+import { RecordId } from "surrealdb";
 import { edge, orm, t, table } from "../../src";
+import type { TestSurreal } from "../helpers/db";
 import { withTestDb } from "./setup";
 
 const member = table("member", {
@@ -16,7 +18,7 @@ const knows = edge("member", "knows", "member", {
 const from = new RecordId("member", "ra");
 const to = new RecordId("member", "rb");
 
-async function setup({ surreal }: { surreal: Surreal }) {
+async function setup({ surreal }: { surreal: TestSurreal }) {
 	await surreal.query(`
 		DEFINE TABLE IF NOT EXISTS member;
 		DEFINE TABLE IF NOT EXISTS knows;
@@ -26,8 +28,10 @@ async function setup({ surreal }: { surreal: Surreal }) {
 }
 
 /** The number of edges stored, read past the ORM. */
-async function countEdges(surreal: Surreal): Promise<number> {
-	const [rows] = await surreal.query<[unknown[]]>("SELECT * FROM knows");
+async function countEdges(surreal: TestSurreal): Promise<number> {
+	const [rows] = await surreal.query("SELECT * FROM knows", {
+		decoder: Schema.Tuple([Schema.Array(Schema.Unknown)]),
+	});
 	return rows.length;
 }
 

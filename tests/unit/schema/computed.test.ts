@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
 import {
 	__display,
 	__type,
@@ -9,6 +9,9 @@ import {
 	t,
 	table,
 } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 // Compile-time equality assertion helper.
 type Equal<A, B> =
@@ -30,7 +33,7 @@ const user = table("user", { first: t.string(), last: t.string() })
 			.len(),
 	);
 
-const db = orm(new Surreal(), user, post);
+const db = orm(client, user, post);
 
 describe("TableSchema.computed()", () => {
 	test("adds the field to the row schema, typed as declared", () => {

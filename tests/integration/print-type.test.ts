@@ -1,8 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { t } from "../../src";
 import { printSurqlType } from "../../src/schema/ddl/print-type";
 import type { AbstractType } from "../../src/types/classes";
 import { withTestDb } from "./setup";
+
+/** The answer of `INFO FOR TABLE`, as far as these tests read it. */
+const TableInfo = Schema.Tuple([
+	Schema.Struct({ fields: Schema.Record(Schema.String, Schema.String) }),
+]);
 
 /**
  * Every type expression the printer can emit must actually parse.
@@ -60,9 +66,9 @@ describe("Generated type expressions are valid SurrealQL", () => {
 			`DEFINE FIELD ${field} ON TABLE type_probe TYPE ${surql};`,
 		);
 
-		const [info] = await db().surreal.query<
-			[{ fields: Record<string, string> }]
-		>("INFO FOR TABLE type_probe;");
+		const [info] = await db().surreal.query("INFO FOR TABLE type_probe;", {
+			decoder: TableInfo,
+		});
 		expect(info.fields[field]).toBeDefined();
 	});
 
@@ -76,9 +82,9 @@ describe("Generated type expressions are valid SurrealQL", () => {
 			"DEFINE FIELD opt ON TABLE type_probe TYPE option<string>;",
 		);
 
-		const [info] = await db().surreal.query<
-			[{ fields: Record<string, string> }]
-		>("INFO FOR TABLE type_probe;");
+		const [info] = await db().surreal.query("INFO FOR TABLE type_probe;", {
+			decoder: TableInfo,
+		});
 
 		expect(info.fields.opt).toContain("TYPE none | string");
 		expect(info.fields.opt).not.toContain("option<string>");
@@ -89,9 +95,9 @@ describe("Generated type expressions are valid SurrealQL", () => {
 			"DEFINE FIELD deep ON TABLE type_probe TYPE option<array<option<record<user>>>>;",
 		);
 
-		const [info] = await db().surreal.query<
-			[{ fields: Record<string, string> }]
-		>("INFO FOR TABLE type_probe;");
+		const [info] = await db().surreal.query("INFO FOR TABLE type_probe;", {
+			decoder: TableInfo,
+		});
 
 		expect(info.fields.deep).toContain(
 			"TYPE none | array<none | record<user>>",
@@ -103,9 +109,9 @@ describe("Generated type expressions are valid SurrealQL", () => {
 			"DEFINE FIELD capped ON TABLE type_probe TYPE array<string, 10>;",
 		);
 
-		const [info] = await db().surreal.query<
-			[{ fields: Record<string, string> }]
-		>("INFO FOR TABLE type_probe;");
+		const [info] = await db().surreal.query("INFO FOR TABLE type_probe;", {
+			decoder: TableInfo,
+		});
 
 		expect(info.fields.capped).toContain("TYPE array<string, 10>");
 	});
@@ -132,9 +138,9 @@ describe("Reference delete actions", () => {
 			`DEFINE FIELD ${field} ON TABLE ref_probe TYPE record<other> REFERENCE ON DELETE ${action};`,
 		);
 
-		const [info] = await db().surreal.query<
-			[{ fields: Record<string, string> }]
-		>("INFO FOR TABLE ref_probe;");
+		const [info] = await db().surreal.query("INFO FOR TABLE ref_probe;", {
+			decoder: TableInfo,
+		});
 
 		expect(info.fields[field]).toBeDefined();
 	});

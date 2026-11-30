@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 /**
  * Compile-time assertions for the result types of array methods whose SurrealDB
@@ -22,7 +24,7 @@ const doc = table("doc", {
 	grid: t.array(t.array(t.number())),
 });
 
-const db = orm(new Surreal(), doc);
+const db = orm(client, doc);
 
 function render(query: unknown) {
 	const ctx = displayContext();

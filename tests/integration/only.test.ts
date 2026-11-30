@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { RecordId } from "surrealdb";
 import { TypeParseError } from "../../src";
 import { seedTestData } from "../helpers/db";
@@ -170,10 +171,10 @@ describe(".only() integration tests", () => {
 			expect(user.id.id).toBe("alice");
 			expect(user.age).toBe(31);
 
-			const stored = await surreal.select<{ age: number }>(
-				new RecordId("user", "alice"),
-			);
-			expect(stored?.age).toBe(31);
+			const stored = await surreal.select(new RecordId("user", "alice"), {
+				decoder: Schema.Struct({ age: Schema.Number }),
+			});
+			expect(stored.age).toBe(31);
 		});
 
 		test("upsert().only() creates, then updates, a single record", async () => {

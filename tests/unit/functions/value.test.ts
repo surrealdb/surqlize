@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, t, table, value } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Value functions", () => {
 	const user = table("user", {
@@ -8,7 +10,7 @@ describe("Value functions", () => {
 		data: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("value.diff() generates value::diff", () => {
 		const query = db.select("user").return((user) => ({

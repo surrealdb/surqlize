@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { UnsuccessfulApiError } from "surrealdb";
+import { SurrealUnsuccessfulApiError } from "surrealdb";
 import { api, TypeParseError, t } from "../../src";
 import { atLeast, serverVersion } from "../helpers/db";
 import { withTestDb } from "./setup";
@@ -292,10 +292,10 @@ describe("DEFINE API integration tests", () => {
 			await client.get("/missing");
 			expect.unreachable();
 		} catch (err) {
-			expect(err).toBeInstanceOf(UnsuccessfulApiError);
-			const { response } = err as UnsuccessfulApiError;
-			expect(response.status).toBe(404);
-			expect(response.body).toBe("no such thing");
+			expect(err).toBeInstanceOf(SurrealUnsuccessfulApiError);
+			if (!(err instanceof SurrealUnsuccessfulApiError)) throw err;
+			expect(err.status).toBe(404);
+			expect(err.body).toBe("no such thing");
 		}
 
 		// A body that happens to fit it is still a failure.
@@ -303,10 +303,10 @@ describe("DEFINE API integration tests", () => {
 			await client.get("/missing_shaped");
 			expect.unreachable();
 		} catch (err) {
-			expect(err).toBeInstanceOf(UnsuccessfulApiError);
-			const { response } = err as UnsuccessfulApiError;
-			expect(response.status).toBe(404);
-			expect(response.body).toEqual({ message: "gone" });
+			expect(err).toBeInstanceOf(SurrealUnsuccessfulApiError);
+			if (!(err instanceof SurrealUnsuccessfulApiError)) throw err;
+			expect(err.status).toBe(404);
+			expect(err.body).toEqual({ message: "gone" });
 		}
 	});
 
@@ -336,10 +336,10 @@ describe("DEFINE API integration tests", () => {
 				await client.get("/boom");
 				expect.unreachable();
 			} catch (err) {
-				expect(err).toBeInstanceOf(UnsuccessfulApiError);
-				const { response } = err as UnsuccessfulApiError;
-				expect(response.status).toBe(500);
-				expect(String(response.body)).toContain("boom");
+				expect(err).toBeInstanceOf(SurrealUnsuccessfulApiError);
+				if (!(err instanceof SurrealUnsuccessfulApiError)) throw err;
+				expect(err.status).toBe(500);
+				expect(String(err.body)).toContain("boom");
 			}
 		},
 	);

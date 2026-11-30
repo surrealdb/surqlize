@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { t, table } from "../../src";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
@@ -113,10 +114,13 @@ describe("Database-level definitions", () => {
 
 		/** The analyzer names the database has. */
 		async function analyzers(): Promise<string[]> {
-			const [info] =
-				await db().surreal.query<[{ analyzers: Record<string, string> }]>(
-					"INFO FOR DB;",
-				);
+			const [info] = await db().surreal.query("INFO FOR DB;", {
+				decoder: Schema.Tuple([
+					Schema.Struct({
+						analyzers: Schema.Record(Schema.String, Schema.String),
+					}),
+				]),
+			});
 			return Object.keys(info.analyzers).sort();
 		}
 

@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Date functions", () => {
 	const user = table("user", {
 		created: t.date(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("day() generates time::day", () => {
 		const query = db.select("user").return((user) => ({

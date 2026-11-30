@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { edge, orm, t, table } from "../../../src";
 
 // Compile-time equality assertion helper.
@@ -27,7 +28,7 @@ const knows = edge("member", "knows", "member", {
  * These functions are never called. The assertions are checked by the compiler
  * (`bun run type-check`), so a wrong result type fails the type check.
  */
-const db = orm(new Surreal(), member, knows);
+const db = orm({} as SurrealConnection, member, knows);
 
 async function createResults() {
 	// CREATE .set() and .merge(): written fields, defaults and option fields.

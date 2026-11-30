@@ -7,9 +7,11 @@ on:
   push:
     branches:
       - main
+      - v1-effect
   pull_request:
     branches:
       - main
+      - v1-effect
 
 jobs:
   lint:
@@ -198,7 +200,7 @@ jobs:
           cp surqlize-*.tgz /tmp/smoke-test/
           cd /tmp/smoke-test
           npm init -y
-          npm install surqlize-*.tgz surrealdb@^2.1.0 typescript@${{ matrix.typescript }}
+          npm install surqlize-*.tgz "$(node -p "require(process.env.GITHUB_WORKSPACE + '/package.json').devDependencies.surrealdb")" effect@^4.1.7 typescript@${{ matrix.typescript }}
 
       - name: Copy smoke test scripts
         run: cp tests/smoke/* /tmp/smoke-test/

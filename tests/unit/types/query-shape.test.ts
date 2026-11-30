@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { math, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 /**
  * Compile-time assertions for the row types that split(), return() and the
@@ -20,7 +22,7 @@ const article = table("article", {
 	rating: t.number(),
 });
 
-const db = orm(new Surreal(), article);
+const db = orm(client, article);
 
 describe("split() row types", () => {
 	test("a split array field is typed as one element; other fields keep their type", () => {

@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
 import { __display, displayContext, edge, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 /**
  * `relate().return(cb)` must type its result as precisely as `create().return(cb)`
@@ -21,7 +24,7 @@ const follows = edge("person", "follows", "person", {
 	weight: t.number(),
 	label: t.string(),
 });
-const db = orm(new Surreal(), person, follows);
+const db = orm(client, person, follows);
 const from = new RecordId("person", "a");
 const to = new RecordId("person", "b");
 
@@ -29,7 +32,7 @@ const dated = edge("person", "knows", "person", {
 	weight: t.number().default(1),
 	since: t.option(t.number()),
 });
-const withDefaults = orm(new Surreal(), person, dated);
+const withDefaults = orm(client, person, dated);
 
 describe("relate() result types with defaults", () => {
 	test("a defaulted edge field is typed as present after set() (RELATE applies it)", () => {

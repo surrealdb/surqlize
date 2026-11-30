@@ -1,116 +1,140 @@
 import { describe, expect, test } from "bun:test";
-import type { SurrealSession } from "surrealdb";
-import { orm, Transaction, t, table } from "../../../src";
+import { SurrealQueryError } from "surrealdb";
+import {
+	orm,
+	type SurrealConnection,
+	Transaction,
+	t,
+	table,
+} from "../../../src";
 
-type Recorded = {
-	signals: Array<AbortSignal | undefined>;
-	requestTimeouts: number[];
-	retries: unknown[];
+type CallOptions = {
+	signal?: AbortSignal;
+	requestTimeout?: number | "none";
 };
 
 /**
- * A stand-in for the SDK's `Query`: configured through `.signal()`,
- * `.requestTimeout()` and `.retry()`, each of which returns it, and awaited for
- * the (empty) result of one statement.
+ * A stand-in for the facade's `query(text, options)`: it records the call
+ * options it was given and answers the (empty) result of one statement, or
+ * fails with what `fail` gives for the attempt.
  */
-function mockSdkQuery(recorded: Recorded) {
-	const query = {
-		signal(signal: AbortSignal | undefined) {
-			recorded.signals.push(signal);
-			return query;
+function mockSurreal(fail?: (attempt: number) => unknown) {
+	const calls: CallOptions[] = [];
+	const surreal = {
+		query: async (_text: string, options: CallOptions = {}) => {
+			const { signal, requestTimeout } = options;
+			calls.push({
+				...(signal ? { signal } : {}),
+				...(requestTimeout !== undefined ? { requestTimeout } : {}),
+			});
+			const error = fail?.(calls.length);
+			if (error) throw error;
+			return [[]];
 		},
-		requestTimeout(milliseconds: number) {
-			recorded.requestTimeouts.push(milliseconds);
-			return query;
-		},
-		retry(options?: unknown) {
-			recorded.retries.push(options);
-			return query;
-		},
-		// biome-ignore lint/suspicious/noThenProperty: stands in for a thenable SDK query
-		then(
-			onFulfilled: (value: unknown[]) => unknown,
-			onRejected?: (reason: unknown) => unknown,
-		) {
-			return Promise.resolve([[]]).then(onFulfilled, onRejected);
-		},
-	};
-	return query;
+	} as unknown as SurrealConnection;
+	return { surreal, calls };
 }
 
-function mockSurreal() {
-	const recorded: Recorded = { signals: [], requestTimeouts: [], retries: [] };
-	const surreal = {
-		query: () => mockSdkQuery(recorded),
-	} as unknown as SurrealSession;
-	return { surreal, recorded };
-}
+const conflict = () =>
+	new SurrealQueryError({
+		code: -32000,
+		message: "Transaction conflict: retry the transaction",
+		details: { kind: "TransactionConflict" } as never,
+		statement: undefined,
+	});
 
 describe("Query request options", () => {
 	const user = table("user", { name: t.string() });
 
 	test("forwards nothing when no option is set", async () => {
-		const { surreal, recorded } = mockSurreal();
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
 
 		await db.select("user");
 
-		expect(recorded).toEqual({ signals: [], requestTimeouts: [], retries: [] });
+		expect(calls).toEqual([{}]);
 	});
 
 	test(".signal() is forwarded to the SDK query", async () => {
-		const { surreal, recorded } = mockSurreal();
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
 		const signal = new AbortController().signal;
 
 		await db.select("user").signal(signal);
 
-		expect(recorded.signals).toEqual([signal]);
+		expect(calls).toEqual([{ signal }]);
 	});
 
-	test("signals combine, in the order they were added", async () => {
-		const { surreal, recorded } = mockSurreal();
+	test("signals combine: the query is abandoned when any of them aborts", async () => {
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
-		const first = new AbortController().signal;
-		const second = new AbortController().signal;
+		const first = new AbortController();
+		const second = new AbortController();
 
-		await db.select("user").signal(first).signal(second);
+		await db.select("user").signal(first.signal).signal(second.signal);
 
-		expect(recorded.signals).toEqual([first, second]);
+		const combined = calls[0]?.signal;
+		expect(combined?.aborted).toBe(false);
+		second.abort("stop");
+		expect(combined?.aborted).toBe(true);
+		expect(combined?.reason).toBe("stop");
 	});
 
 	test("a missing signal changes nothing", async () => {
-		const { surreal, recorded } = mockSurreal();
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
 
 		await db.select("user").signal(undefined);
 
-		expect(recorded.signals).toEqual([]);
+		expect(calls).toEqual([{}]);
 	});
 
-	test(".requestTimeout() is forwarded, including 0 (no limit)", async () => {
-		const { surreal, recorded } = mockSurreal();
+	test(".requestTimeout() is forwarded, with 0 as no limit", async () => {
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
 
 		await db.select("user").requestTimeout(250);
 		await db.select("user").requestTimeout(0);
 
-		expect(recorded.requestTimeouts).toEqual([250, 0]);
+		expect(calls).toEqual([
+			{ requestTimeout: 250 },
+			{ requestTimeout: "none" },
+		]);
 	});
 
-	test(".retry() defaults to enabled, and takes options or false", async () => {
-		const { surreal, recorded } = mockSurreal();
-		const db = orm(surreal, user);
+	test(".retry() sends the query again after a conflict, and takes options or false", async () => {
+		const retried = mockSurreal((attempt) =>
+			attempt < 3 ? conflict() : undefined,
+		);
+		await orm(retried.surreal, user).select("user").retry({ retryDelay: 1 });
+		expect(retried.calls).toHaveLength(3);
 
-		await db.select("user").retry();
-		await db.select("user").retry({ attempts: 2 });
-		await db.select("user").retry(false);
+		const limited = mockSurreal(() => conflict());
+		await expect(
+			orm(limited.surreal, user)
+				.select("user")
+				.retry({ attempts: 2, retryDelay: 1 })
+				.execute(),
+		).rejects.toBeInstanceOf(SurrealQueryError);
+		expect(limited.calls).toHaveLength(3);
 
-		expect(recorded.retries).toEqual([true, { attempts: 2 }, false]);
+		const off = mockSurreal(() => conflict());
+		await expect(
+			orm(off.surreal, user).select("user").retry(false).execute(),
+		).rejects.toBeInstanceOf(SurrealQueryError);
+		expect(off.calls).toHaveLength(1);
+	});
+
+	test(".retry() does not send again after an error that is not a conflict", async () => {
+		const { surreal, calls } = mockSurreal(() => new Error("refused"));
+		await expect(
+			orm(surreal, user).select("user").retry({ retryDelay: 1 }).execute(),
+		).rejects.toThrow("refused");
+		expect(calls).toHaveLength(1);
 	});
 
 	test("options apply to every kind of query and the .then accessors", async () => {
-		const { surreal, recorded } = mockSurreal();
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
 
 		await db.create("user").set({ name: "a" }).requestTimeout(1);
@@ -119,11 +143,11 @@ describe("Query request options", () => {
 		await db.select("user").requestTimeout(4).then.val();
 		await db.select("user").requestTimeout(5).then.at(0);
 
-		expect(recorded.requestTimeouts).toEqual([1, 2, 3, 4, 5]);
+		expect(calls.map((call) => call.requestTimeout)).toEqual([1, 2, 3, 4, 5]);
 	});
 
 	test("options are immutable: each call derives a new query", async () => {
-		const { surreal, recorded } = mockSurreal();
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
 		const signal = new AbortController().signal;
 
@@ -132,12 +156,10 @@ describe("Query request options", () => {
 
 		expect(configured).not.toBe(base);
 		await base;
-		expect(recorded).toEqual({ signals: [], requestTimeouts: [], retries: [] });
+		expect(calls).toEqual([{}]);
 
 		await configured;
-		expect(recorded.signals).toEqual([signal]);
-		expect(recorded.requestTimeouts).toEqual([99]);
-		expect(recorded.retries).toEqual([true]);
+		expect(calls[1]).toEqual({ signal, requestTimeout: 99 });
 	});
 
 	test("options do not change the rendered SurrealQL", () => {
@@ -157,84 +179,52 @@ describe("Query request options", () => {
 describe("Orm.withSignal()", () => {
 	const user = table("user", { name: t.string() });
 
-	/** A session whose `withSignal()` returns a distinguishable scoped handle. */
-	function scopedSurreal() {
-		const queried: string[] = [];
-		const scoped = {
-			name: "scoped",
-			query: () => {
-				queried.push("scoped");
-				return mockSdkQuery({ signals: [], requestTimeouts: [], retries: [] });
-			},
-		};
-		const bound: Array<AbortSignal | undefined> = [];
-		const surreal = {
-			name: "session",
-			query: () => {
-				queried.push("session");
-				return mockSdkQuery({ signals: [], requestTimeouts: [], retries: [] });
-			},
-			withSignal: (signal: AbortSignal | undefined) => {
-				bound.push(signal);
-				return scoped;
-			},
-		};
-		return {
-			surreal: surreal as unknown as SurrealSession,
-			queried,
-			bound,
-			scoped,
-		};
-	}
-
-	test("returns an ORM bound to the scoped handle, sharing the schema", async () => {
-		const { surreal, queried, bound, scoped } = scopedSurreal();
+	test("returns an ORM on the same connection whose queries carry the signal", async () => {
+		const { surreal, calls } = mockSurreal();
 		const db = orm(surreal, user);
 		const signal = new AbortController().signal;
 
 		const scopedDb = db.withSignal(signal);
 
-		expect(bound).toEqual([signal]);
 		expect(scopedDb).not.toBe(db);
-		expect(scopedDb.surreal).toBe(scoped as never);
+		expect(scopedDb.surreal).toBe(surreal);
 		expect(scopedDb.tables).toBe(db.tables);
 		expect(scopedDb.lookup).toBe(db.lookup);
 
 		await scopedDb.select("user");
 		await db.select("user");
-		expect(queried).toEqual(["scoped", "session"]);
+		expect(calls).toEqual([{ signal }, {}]);
 	});
 
 	test("leaves the original ORM untouched", () => {
-		const { surreal } = scopedSurreal();
+		const { surreal } = mockSurreal();
 		const db = orm(surreal, user);
 
 		db.withSignal(new AbortController().signal);
 
 		expect(db.surreal).toBe(surreal);
+		expect(db.request).toEqual({});
 	});
 
 	test("on a Transaction, returns a Transaction on the same transaction", async () => {
 		const events: string[] = [];
-		const makeTransaction = (label: string) => {
-			const txn = {
-				query: () =>
-					mockSdkQuery({ signals: [], requestTimeouts: [], retries: [] }),
-				commit: () => {
-					events.push(`commit:${label}`);
-					return Promise.resolve();
-				},
-				cancel: () => {
-					events.push(`cancel:${label}`);
-					return Promise.resolve();
-				},
-				withSignal: () => makeTransaction(`${label}+signal`),
-			};
-			return txn;
+		const handle = {
+			query: async () => [[]],
 		};
 		const surreal = {
-			beginTransaction: () => Promise.resolve(makeTransaction("tx")),
-		} as unknown as SurrealSession;
+			withTransaction: async (
+				body: (tx: typeof handle) => Promise<unknown>,
+			) => {
+				try {
+					const result = await body(handle);
+					events.push("commit");
+					return result;
+				} catch (error) {
+					events.push("cancel");
+					throw error;
+				}
+			},
+		} as unknown as SurrealConnection;
 		const db = orm(surreal, user);
 
 		const tx = await db.transaction();
@@ -242,8 +232,28 @@ describe("Orm.withSignal()", () => {
 
 		expect(scoped).toBeInstanceOf(Transaction);
 		expect(scoped).not.toBe(tx);
+		expect(scoped.surreal).toBe(tx.surreal);
 		await scoped.commit();
-		await scoped.cancel();
-		expect(events).toEqual(["commit:tx+signal", "cancel:tx+signal"]);
+		expect(events).toEqual(["commit"]);
+	});
+
+	test("cancel() of a manual transaction cancels it and resolves", async () => {
+		const events: string[] = [];
+		const surreal = {
+			withTransaction: async (body: (tx: object) => Promise<unknown>) => {
+				try {
+					const result = await body({ query: async () => [[]] });
+					events.push("commit");
+					return result;
+				} catch (error) {
+					events.push("cancel");
+					throw error;
+				}
+			},
+		} as unknown as SurrealConnection;
+		const tx = await orm(surreal, user).transaction();
+
+		await tx.cancel();
+		expect(events).toEqual(["cancel"]);
 	});
 });

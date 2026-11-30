@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { edge, expr, t, table } from "../../src";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
@@ -133,8 +134,13 @@ describe("Diffing a schema against a database", () => {
 
 		await migrate([renamed]);
 
-		const [rows] = await db().surreal.query<[{ displayName: string }[]]>(
+		const [rows] = await db().surreal.query(
 			"SELECT displayName FROM account;",
+			{
+				decoder: Schema.Tuple([
+					Schema.Array(Schema.Struct({ displayName: Schema.String })),
+				]),
+			},
 		);
 		expect(rows[0]?.displayName).toBe("alice");
 	});

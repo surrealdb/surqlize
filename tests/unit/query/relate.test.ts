@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, edge, orm, t, table } from "../../../src";
 
 type Equal<A, B> =
@@ -20,7 +21,7 @@ describe("RELATE queries", () => {
 		created: t.date(),
 	});
 
-	const db = orm(new Surreal(), user, post, authored);
+	const db = orm({} as SurrealConnection, user, post, authored);
 
 	test("generates RELATE with single from and to", () => {
 		const query = db.relate(
@@ -274,7 +275,7 @@ describe("RELATE content typing", () => {
 		note: t.string().default(""),
 		tag: t.option(t.string()),
 	});
-	const db = orm(new Surreal(), user, knows);
+	const db = orm({} as SurrealConnection, user, knows);
 	const a = new RecordId("user", 1);
 	const b = new RecordId("user", 2);
 
@@ -307,7 +308,7 @@ describe("RELATE endpoints from queries", () => {
 	const user = table("user", { name: t.string() });
 	const post = table("post", { title: t.string() });
 	const authored = edge("user", "authored", "post", { created: t.date() });
-	const db = orm(new Surreal(), user, post, authored);
+	const db = orm({} as SurrealConnection, user, post, authored);
 
 	test("a select of rows, or a single row, is an endpoint", () => {
 		// Type-level: these compile. The function is never called.

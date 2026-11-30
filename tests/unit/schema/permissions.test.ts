@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal, Uuid } from "surrealdb";
+import { RecordId, Uuid } from "surrealdb";
 import {
 	and,
 	authenticatedAs,
@@ -19,6 +19,9 @@ import {
 } from "../../../src/schema/ddl/define";
 import { flattenFields } from "../../../src/schema/ddl/flatten";
 import type { SessionType } from "../../../src/schema/ddl/permissions";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 /** Render one field of a table, by name. */
 function field(schema: Parameters<typeof defineSchema>[0], name: string) {
@@ -314,7 +317,7 @@ describe("where generation", () => {
 		const post = table("post", { owner: t.record("user") }).permissions({
 			select: asUser((row) => row.owner.name.eq("x")),
 		});
-		const db = orm(new Surreal(), user, post);
+		const db = orm(client, user, post);
 		const { statements } = generateSchema(db);
 
 		expect(statements.find((s) => s.name === "post")?.sql).toBe(

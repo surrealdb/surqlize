@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import {
 	__display,
 	displayContext,
@@ -8,6 +7,9 @@ import {
 	table,
 	type_ as typeFn,
 } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Type functions", () => {
 	const user = table("user", {
@@ -17,7 +19,7 @@ describe("Type functions", () => {
 		coordinates: t.array([t.number(), t.number()]),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("type.isString() generates type::is_string", () => {
 		const query = db.select("user").return((user) => ({

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { edge, expr, t, table } from "../../src";
 import { canonicalise } from "../../src/migrator/canonical";
 import type { DefinableSchema } from "../../src/schema/ddl/define";
@@ -27,9 +28,13 @@ describe("Generated and stored definitions canonicalise alike", () => {
 		const generated = defineSchema(schema);
 		await db().surreal.query(generated.join("\n"));
 
-		const [info] = await db().surreal.query<
-			[{ fields: Record<string, string> }]
-		>(`INFO FOR TABLE ${schema.tb};`);
+		const [info] = await db().surreal.query(`INFO FOR TABLE ${schema.tb};`, {
+			decoder: Schema.Tuple([
+				Schema.Struct({
+					fields: Schema.Record(Schema.String, Schema.String),
+				}),
+			]),
+		});
 
 		return { generated, stored: info.fields };
 	}

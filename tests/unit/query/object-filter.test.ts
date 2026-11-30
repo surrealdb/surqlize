@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	and,
@@ -21,7 +21,7 @@ describe("object-based where / orderBy", () => {
 		org: t.record("org"),
 	});
 	const org = table("org", { title: t.string(), size: t.number() });
-	const db = orm(new Surreal(), user, org);
+	const db = orm({} as SurrealConnection, user, org);
 
 	const render = (q: { [__display]: (c: never) => string }) => {
 		const ctx = displayContext();
@@ -135,7 +135,7 @@ describe("object-based where / orderBy", () => {
 
 	test("field names that shadow operators still resolve as fields", () => {
 		const shadow = table("shadow", { gt: t.number(), eq: t.number() });
-		const d = orm(new Surreal(), shadow);
+		const d = orm({} as SurrealConnection, shadow);
 		const { sql } = render(d.select("shadow").where({ eq: 2, gt: 1 }));
 		expect(sql).toContain("$this.eq = ");
 		expect(sql).toContain("$this.gt = ");

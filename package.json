@@ -1,6 +1,6 @@
 {
 	"name": "surqlize",
-	"version": "0.1.0",
+	"version": "1.0.0-alpha.0",
 	"description": "A type-safe TypeScript ORM for SurrealDB",
 	"type": "module",
 	"repository": {
@@ -63,20 +63,22 @@
 		"@types/react": "^19.0.0",
 		"@types/react-dom": "^19.0.0",
 		"@types/react-test-renderer": "^19.0.0",
+		"effect": "^4.1.7",
 		"react": "^19.0.0",
 		"react-dom": "^19.0.0",
 		"react-test-renderer": "^19.0.0",
 		"solid-js": "^1.8.0",
-		"surrealdb": "^2.1.0",
+		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2-cd3eb5473a8b",
 		"svelte": "^5.0.0",
 		"tsup": "^8.5.1",
 		"vue": "^3.3.0"
 	},
 	"peerDependencies": {
+		"effect": "^4.1.7",
 		"react": "^18.0.0 || ^19.0.0",
 		"solid-js": "^1.8.0",
-		"surrealdb": "^2.1.0",
-		"typescript": "^5.0.0 || ^6.0.0",
+		"surrealdb": "^3.0.0-alpha.2",
+		"typescript": "^5.0.0 || ^6.0.0 || ^7.0.0 || 7.1.0-beta",
 		"vue": "^3.3.0"
 	},
 	"peerDependenciesMeta": {
@@ -91,6 +93,7 @@
 		}
 	},
 	"scripts": {
+		"prepare": "tsup",
 		"all": "bun test && bun run type-check && biome check .",
 		"test": "bun test",
 		"test:unit": "bun test tests/unit/",

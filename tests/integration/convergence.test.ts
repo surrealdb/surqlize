@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { edge, expr, t, table } from "../../src";
 import type { Definition } from "../../src/cli/schema";
 import { diff } from "../../src/migrator/diff";
@@ -13,6 +14,15 @@ import {
 } from "../../src/schema/ddl/entities";
 import { atLeast, serverVersion } from "../helpers/db";
 import { withTestDb } from "./setup";
+
+/** The answer of one statement that returns rows of `fields`. */
+const rowsOf = <const Fields extends Schema.Struct.Fields>(fields: Fields) =>
+	Schema.Tuple([Schema.Array(Schema.Struct(fields))]);
+
+/** The answer of `INFO FOR TABLE`, as far as these tests read it. */
+const TableInfo = Schema.Tuple([
+	Schema.Struct({ indexes: Schema.Record(Schema.String, Schema.String) }),
+]);
 
 // What a key-set access reads back (only the session duration, `NONE` unless
 // one was given) was observed on 3.2.3, so these run from there.
@@ -409,14 +419,16 @@ describe("Defaults converge and mean what they say", () => {
 
 		expect(await applyTwice([probe])).toEqual([]);
 
-		const [created] =
-			await db().surreal.query<[Record<string, unknown>[]]>(
-				"CREATE probe:one;",
-			);
-		const row = created?.[0];
+		const [created] = await db().surreal.query("CREATE probe:one;", {
+			decoder: Schema.Tuple([
+				Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+			]),
+		});
+		const row = created[0];
+		const some = row?.some;
 
-		expect(row?.some).toBeInstanceOf(Set);
-		expect([...(row?.some as Set<string>)].sort()).toEqual(["a", "b"]);
+		expect(some).toBeInstanceOf(Set);
+		expect(some instanceof Set ? [...some].sort() : some).toEqual(["a", "b"]);
 		expect(row?.empty).toEqual(new Set());
 		expect(row?.maybe).toEqual(new Set());
 		expect(row?.always).toEqual(new Set([1]));
@@ -437,9 +449,9 @@ describe("Defaults converge and mean what they say", () => {
 
 		expect(await applyTwice([probe])).toEqual([]);
 
-		const [created] = await db().surreal.query<[{ at: unknown }[]]>(
-			"CREATE probe RETURN at;",
-		);
+		const [created] = await db().surreal.query("CREATE probe RETURN at;", {
+			decoder: rowsOf({ at: Schema.Unknown }),
+		});
 
 		// The call ran: a stored literal would come back as the text of it
 		expect(String(created?.[0]?.at)).not.toBe("time::now()");
@@ -452,9 +464,9 @@ describe("Defaults converge and mean what they say", () => {
 
 		expect(await applyTwice([probe])).toEqual([]);
 
-		const [created] = await db().surreal.query<[{ label: string }[]]>(
-			"CREATE probe RETURN label;",
-		);
+		const [created] = await db().surreal.query("CREATE probe RETURN label;", {
+			decoder: rowsOf({ label: Schema.String }),
+		});
 
 		expect(created?.[0]?.label).toBe("some::thing");
 	});
@@ -477,9 +489,9 @@ describe("Defaults converge and mean what they say", () => {
 
 		expect(await applyTwice([probe])).toEqual([]);
 
-		const [created] = await db().surreal.query<[{ label: string }[]]>(
-			"CREATE probe RETURN label;",
-		);
+		const [created] = await db().surreal.query("CREATE probe RETURN label;", {
+			decoder: rowsOf({ label: Schema.String }),
+		});
 
 		expect(created?.[0]?.label).toBe("time::now()");
 	});
@@ -513,9 +525,9 @@ describe("Renaming a field that an index covers", () => {
 		const second = diff([after], await introspect(db().surreal));
 		await db().surreal.query(second.up.join("\n"));
 
-		const [info] = await db().surreal.query<
-			[{ indexes: Record<string, string> }]
-		>("INFO FOR TABLE user;");
+		const [info] = await db().surreal.query("INFO FOR TABLE user;", {
+			decoder: TableInfo,
+		});
 
 		expect(info.indexes.by_name).toContain("FIELDS name");
 		expect(info.indexes.by_name).not.toContain("full_name");
@@ -541,9 +553,9 @@ describe("Renaming a field that an index covers", () => {
 			diff([after], await introspect(db().surreal)).up.join("\n"),
 		);
 
-		const [rows] = await db().surreal.query<[{ name: string }[]]>(
-			"SELECT name FROM user;",
-		);
+		const [rows] = await db().surreal.query("SELECT name FROM user;", {
+			decoder: rowsOf({ name: Schema.String }),
+		});
 		expect(rows?.[0]?.name).toBe("Ada");
 
 		// The rebuilt index still rejects a duplicate
@@ -573,9 +585,9 @@ describe("Renaming a field that an index covers", () => {
 			diff([after], await introspect(db().surreal)).up.join("\n"),
 		);
 
-		const [info] = await db().surreal.query<
-			[{ indexes: Record<string, string> }]
-		>("INFO FOR TABLE user;");
+		const [info] = await db().surreal.query("INFO FOR TABLE user;", {
+			decoder: TableInfo,
+		});
 
 		expect(info.indexes.undeclared).toContain("full_name");
 	});

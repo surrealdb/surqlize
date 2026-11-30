@@ -248,8 +248,7 @@ describe("generated schema parity (integration)", () => {
 		const { surreal } = getTestDb();
 		try {
 			await surreal.query("CREATE type::record('parity', $id) CONTENT $data", {
-				id,
-				data,
+				bindings: { id, data },
 			});
 			return true;
 		} catch {

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, edge, orm, t, table } from "../../../src";
 
 const user = table("user", {
@@ -22,7 +23,7 @@ const authored = edge("user", "authored", "post", {
 	created: t.date(),
 });
 
-const db = orm(new Surreal(), user, post, authored);
+const db = orm({} as SurrealConnection, user, post, authored);
 
 // ─── SELECT ──────────────────────────────────────────────────────────────────
 

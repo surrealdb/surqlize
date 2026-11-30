@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, orm, t, table, vector } from "../../../src";
 import { OrmError } from "../../../src/error";
 
@@ -19,7 +19,7 @@ describe("ORDER BY an expression", () => {
 		embedding: t.array(t.number()),
 	});
 
-	const db = orm(new Surreal(), doc);
+	const db = orm({} as SurrealConnection, doc);
 
 	test("a function call is hoisted into the projection under an alias and removed by OMIT", () => {
 		const { sql } = render(

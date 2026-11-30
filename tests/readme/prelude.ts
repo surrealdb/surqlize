@@ -8,10 +8,19 @@
  * can be used without a snippet declaring it. A snippet that needs a field
  * with a different type from the one here declares its own table.
  */
+import { Layer } from "effect";
 import { Surreal } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+import * as TestTransport from "surrealdb/testing";
 import { edge, orm, t, table } from "../../src";
 
-export const surreal = new Surreal();
+/**
+ * A client over the SDK's scripted transport, so that the README harness
+ * needs no server: the snippets are type-checked, and nothing is sent.
+ */
+export const surreal = await SurrealClient.connect(
+	Layer.provideMerge(Surreal.layer({}), TestTransport.layer()),
+);
 
 export const user = table("user", {
 	name: t.string(),

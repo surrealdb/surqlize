@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, orm, t, table } from "../../../src";
 
 describe("CREATE queries", () => {
@@ -9,7 +10,7 @@ describe("CREATE queries", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("generates CREATE with SET", () => {
 		const query = db.create("user").set({

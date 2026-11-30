@@ -19,12 +19,14 @@ import * as ts from "typescript";
  *
  * ```ts
  * const SCHEMA = `
- *   import { RecordId, Surreal } from "surrealdb";
+ *   import { RecordId } from "surrealdb";
+ *   import type { testClient } from "./tests/unit/client";
  *   import { edge, orm, t, table } from "./src";
  *   const user = table("user", { name: t.string() });
  *   const post = table("post", { title: t.string() });
  *   const authored = edge("user", "authored", "post", {});
- *   const db = orm(new Surreal(), user, post, authored);
+ *   declare const client: Awaited<ReturnType<typeof testClient>>;
+ *   const db = orm(client, user, post, authored);
  *   void [db, RecordId];
  * `;
  *

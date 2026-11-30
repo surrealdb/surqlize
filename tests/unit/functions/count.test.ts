@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, count, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Count functions", () => {
 	const user = table("user", {
@@ -9,7 +11,7 @@ describe("Count functions", () => {
 		created: t.date(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("count(row) counts rows as count(true)", () => {
 		// A bare count() is named `count` when used as a VALUE, so a single

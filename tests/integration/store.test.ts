@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { createStore, orm, type QueryStore, t, table } from "../../src";
+import { connectSurreal, surrealUrl } from "../helpers/db";
 import { startProxy } from "../helpers/proxy";
 import { withTestDb } from "./setup";
 
@@ -11,9 +11,13 @@ const task = table("task", {
 });
 
 /** Poll until `check` passes, so a missing update fails the test instead of hanging. */
-async function waitFor(check: () => boolean, ms = 10_000, label = "the store") {
+async function waitFor(
+	check: () => boolean | Promise<boolean>,
+	ms = 10_000,
+	label = "the store",
+) {
 	const deadline = Date.now() + ms;
-	while (!check()) {
+	while (!(await check())) {
 		if (Date.now() > deadline)
 			throw new Error(`timed out waiting for ${label}`);
 		await new Promise((r) => setTimeout(r, 25));
@@ -157,53 +161,62 @@ describe("Store (integration)", () => {
 
 	test("reads the table again after the connection drops and returns", async () => {
 		const { surreal } = getTestDb();
-		const proxy = startProxy(process.env.SURREAL_URL || "ws://localhost:8000");
-		const flaky = new Surreal();
+		const proxy = startProxy(surrealUrl());
 		try {
-			await flaky.connect(proxy.url);
-			await flaky.signin({ username: "root", password: "root" });
-			await flaky.use({
-				namespace: surreal.namespace,
-				database: surreal.database,
+			const flaky = await connectSurreal({
+				url: proxy.url,
+				namespace: await surreal.namespace(),
+				database: await surreal.database(),
 			});
-			const db = orm(flaky, task);
-			const store = createStore(db, { idleMs: 20, debounceMs: 10 });
+			try {
+				const db = orm(flaky, task);
+				const store = createStore(db, { idleMs: 20, debounceMs: 10 });
 
-			await surreal.query(
-				'CREATE task:a SET title = "A", done = false, priority = 1',
-			);
-			const all = store.query("task");
-			const stop = all.subscribe(() => {});
-			await waitFor(() => titles(all).join() === "A");
+				await surreal.query(
+					'CREATE task:a SET title = "A", done = false, priority = 1',
+				);
+				const all = store.query("task");
+				const stop = all.subscribe(() => {});
+				await waitFor(() => titles(all).join() === "A");
 
-			proxy.sever();
-			await waitFor(() => flaky.status !== "connected", 10_000, "the drop");
-			// Written while the store's connection is down: it is never delivered.
-			await surreal.query(
-				'CREATE task:b SET title = "B", done = false, priority = 2',
-			);
-			await waitFor(
-				() => flaky.status === "connected",
-				20_000,
-				"the reconnect",
-			);
+				proxy.sever();
+				await waitFor(
+					async () => (await flaky.status()) !== "connected",
+					10_000,
+					"the drop",
+				);
+				// Written while the store's connection is down: it is never delivered.
+				await surreal.query(
+					'CREATE task:b SET title = "B", done = false, priority = 2',
+				);
+				await waitFor(
+					async () => (await flaky.status()) === "connected",
+					20_000,
+					"the reconnect",
+				);
 
-			await waitFor(() => titles(all).join() === "A,B", 15_000, "the re-read");
-			const snap = all.getSnapshot();
-			expect(snap.status === "success" && snap.stale).toBe(false);
+				await waitFor(
+					() => titles(all).join() === "A,B",
+					15_000,
+					"the re-read",
+				);
+				const snap = all.getSnapshot();
+				expect(snap.status === "success" && snap.stale).toBe(false);
 
-			// And it carries on following changes afterwards.
-			await surreal.query(
-				'CREATE task:c SET title = "C", done = false, priority = 3',
-			);
-			await waitFor(
-				() => titles(all).join() === "A,B,C",
-				15_000,
-				"a later change",
-			);
-			stop();
+				// And it carries on following changes afterwards.
+				await surreal.query(
+					'CREATE task:c SET title = "C", done = false, priority = 3',
+				);
+				await waitFor(
+					() => titles(all).join() === "A,B,C",
+					15_000,
+					"a later change",
+				);
+				stop();
+			} finally {
+				await flaky.close();
+			}
 		} finally {
-			await flaky.close();
 			proxy.stop();
 		}
 	});

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, rand, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Rand functions", () => {
 	const user = table("user", {
@@ -9,7 +11,7 @@ describe("Rand functions", () => {
 		created: t.date(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("rand.uuid() generates rand::uuid", () => {
 		const query = db.select("user").return((user) => ({

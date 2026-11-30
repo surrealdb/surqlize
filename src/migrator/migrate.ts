@@ -1,4 +1,6 @@
-import type { SurrealSession } from "surrealdb";
+import { RecordId } from "surrealdb";
+import { OrmError } from "../error";
+import type { AnyConnection } from "../query/request";
 import type { DefinableSchema } from "../schema/ddl/define";
 import type { DatabaseEntity } from "../schema/ddl/entities";
 import { type Diff, type DiffOptions, diff } from "./diff";
@@ -7,8 +9,8 @@ import { unrestorableAccess } from "./secrets";
 
 /** A migration that has been applied, as recorded in the database. */
 export interface AppliedMigration {
-	/** When it ran, and what makes it unique. */
-	id: string;
+	/** When it ran, and what makes it unique: the record SurrealDB stored it as. */
+	id: RecordId | string;
 	appliedAt: string;
 	/**
 	 * The statements that were run, in the form `plan()` reports as `display`: a
@@ -35,7 +37,7 @@ export interface MigrationPlan extends Diff {
  * @param options - How to treat undeclared tables and fields
  */
 export async function plan(
-	surreal: SurrealSession,
+	surreal: AnyConnection,
 	schemas: (DefinableSchema | DatabaseEntity)[],
 	options: DiffOptions = {},
 ): Promise<MigrationPlan> {
@@ -58,7 +60,7 @@ export async function plan(
  * @returns The migration that was recorded, or null when nothing needed doing
  */
 export async function migrate(
-	surreal: SurrealSession,
+	surreal: AnyConnection,
 	schemas: (DefinableSchema | DatabaseEntity)[],
 	options: DiffOptions = {},
 ): Promise<AppliedMigration | null> {
@@ -82,7 +84,7 @@ export async function migrate(
  * @returns The migration that was undone, or null when there is no history
  */
 export async function rollback(
-	surreal: SurrealSession,
+	surreal: AnyConnection,
 ): Promise<AppliedMigration | null> {
 	const history = await applied(surreal);
 	const last = history.at(-1);
@@ -92,7 +94,7 @@ export async function rollback(
 
 	if (last.down.length) await surreal.query(last.down.join("\n"));
 	await surreal.query(`DELETE ${MIGRATIONS_TABLE} WHERE id = $id;`, {
-		id: last.id,
+		bindings: { id: last.id },
 	});
 
 	return last;
@@ -104,15 +106,15 @@ export async function rollback(
  * @param surreal - A session pointed at the target namespace and database
  */
 export async function applied(
-	surreal: SurrealSession,
+	surreal: AnyConnection,
 ): Promise<AppliedMigration[]> {
 	await ensureMigrationsTable(surreal);
 
-	const [rows] = await surreal.query<[AppliedMigration[]]>(
+	const [rows] = await surreal.query(
 		`SELECT * FROM ${MIGRATIONS_TABLE} ORDER BY appliedAt ASC;`,
 	);
 
-	return rows ?? [];
+	return rows === undefined || rows === null ? [] : appliedMigrations(rows);
 }
 
 /**
@@ -137,7 +139,7 @@ export function checksum(statements: string[]): string {
 }
 
 /** Create the migrations table if it is not there yet. */
-async function ensureMigrationsTable(surreal: SurrealSession): Promise<void> {
+async function ensureMigrationsTable(surreal: AnyConnection): Promise<void> {
 	await surreal.query(
 		`DEFINE TABLE IF NOT EXISTS ${MIGRATIONS_TABLE} SCHEMALESS;`,
 	);
@@ -145,7 +147,7 @@ async function ensureMigrationsTable(surreal: SurrealSession): Promise<void> {
 
 /** Write a migration into the history. */
 async function record(
-	surreal: SurrealSession,
+	surreal: AnyConnection,
 	pending: MigrationPlan,
 ): Promise<AppliedMigration> {
 	const migration: Omit<AppliedMigration, "id"> = {
@@ -157,12 +159,18 @@ async function record(
 		checksum: checksum(pending.display),
 	};
 
-	const [created] = await surreal.query<[AppliedMigration[]]>(
+	const [created] = await surreal.query(
 		`CREATE ${MIGRATIONS_TABLE} CONTENT $migration;`,
-		{ migration },
+		{ bindings: { migration } },
 	);
 
-	return created?.[0] as AppliedMigration;
+	const [record] = appliedMigrations(created);
+	if (!record) {
+		throw new OrmError(
+			`Recording the migration in ${MIGRATIONS_TABLE} gave no record`,
+		);
+	}
+	return record;
 }
 
 /**
@@ -197,4 +205,37 @@ function verifyChecksum(migration: AppliedMigration): void {
 			`(expected checksum ${migration.checksum}, got ${actual}). ` +
 			"Rolling it back would not undo what actually ran.",
 	);
+}
+
+const isStrings = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/**
+ * Read the rows of the migrations table, refusing one that is not a recorded
+ * migration rather than handing on a wrong shape.
+ */
+function appliedMigrations(rows: unknown): AppliedMigration[] {
+	if (!Array.isArray(rows)) {
+		throw new OrmError(
+			`Expected the rows of ${MIGRATIONS_TABLE}, got ${typeof rows}`,
+		);
+	}
+	return rows.map((row: unknown, index) => {
+		const { id, appliedAt, up, down, checksum } = (row ?? {}) as Record<
+			string,
+			unknown
+		>;
+		if (
+			!(id instanceof RecordId || typeof id === "string") ||
+			typeof appliedAt !== "string" ||
+			!isStrings(up) ||
+			!isStrings(down) ||
+			typeof checksum !== "string"
+		) {
+			throw new OrmError(
+				`Row ${index} of ${MIGRATIONS_TABLE} is not a recorded migration`,
+			);
+		}
+		return { id, appliedAt, up, down, checksum };
+	});
 }

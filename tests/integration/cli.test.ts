@@ -3,6 +3,10 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Schedule, Schema } from "effect";
+import { Database, isWebSocketUrl, Namespace } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+import { rootCredentials } from "../helpers/db";
 
 /**
  * The `surqlize` binary, driven as a user drives it.
@@ -18,6 +22,11 @@ import { join, resolve } from "node:path";
 
 const CLI = resolve(import.meta.dir, "../../dist/cli.js");
 const URL_ = process.env.SURREAL_URL ?? "ws://localhost:8000";
+
+/** The answer of `INFO FOR DB`, as far as these tests read it. */
+const DbInfo = Schema.Tuple([
+	Schema.Struct({ tables: Schema.Record(Schema.String, Schema.String) }),
+]);
 
 /** Result of running the CLI. */
 interface Run {
@@ -462,18 +471,26 @@ export const widget = table("widget", { name: t.string() });
 
 	/** Whether `url` has the widget table in `database`. */
 	async function hasWidget(url: string, database: string): Promise<boolean> {
-		const { Surreal } = await import("surrealdb");
-		const surreal = new Surreal();
-
-		await surreal.connect(url, { reconnect: false });
-		await surreal.signin({ username: "root", password: "root" });
-		await surreal.use({ namespace: envNamespace, database });
-
-		const [info] =
-			await surreal.query<[{ tables: Record<string, string> }]>("INFO FOR DB;");
-		await surreal.close();
-
-		return "widget" in info.tables;
+		if (!isWebSocketUrl(url)) {
+			throw new Error(`Not a WebSocket address: ${url}`);
+		}
+		const surreal = await SurrealClient.connect(url, {
+			auth: rootCredentials,
+			// Never reconnect: a second server that went away is a failure here
+			reconnect: Schedule.recurs(0),
+		});
+		try {
+			// `use` creates a namespace and database the migration never reached, which a
+			// namespace and database given to `connect` must already be.
+			await surreal.use({
+				namespace: Namespace(envNamespace),
+				database: Database(database),
+			});
+			const [info] = await surreal.query("INFO FOR DB;", { decoder: DbInfo });
+			return "widget" in info.tables;
+		} finally {
+			await surreal.close();
+		}
 	}
 
 	test("config reports the environments the file defines", async () => {

@@ -14,7 +14,7 @@ type Pipe = {
  *
  * ```ts
  * const proxy = startProxy("ws://localhost:8000");
- * await surreal.connect(proxy.url);
+ * const surreal = await connectSurreal({ url: proxy.url });
  * proxy.sever(); // the client sees its connection drop, and reconnects
  * ```
  */
@@ -73,7 +73,7 @@ export function startProxy(target: string) {
 
 	return {
 		/** The address clients connect to in place of the server's. */
-		url: `ws://127.0.0.1:${server.port}`,
+		url: `ws://127.0.0.1:${server.port}` as const,
 		/** Drop every connection that is open through the proxy right now. */
 		sever() {
 			for (const pipe of [...pipes]) {

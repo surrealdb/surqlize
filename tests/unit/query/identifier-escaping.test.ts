@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { count, orm, t, table } from "../../../src";
 
 /**
@@ -22,7 +22,7 @@ describe("identifier escaping", () => {
 		author: t.record("user"),
 	});
 
-	const db = orm(new Surreal(), user, post);
+	const db = orm({} as SurrealConnection, user, post);
 
 	test("ORDER BY quotes non-identifier field names", () => {
 		const sql = db.select("user").orderBy("first name").toString();

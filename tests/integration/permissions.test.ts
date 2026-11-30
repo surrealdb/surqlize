@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { Schema } from "effect";
+import { AccessName, Database, Namespace, RecordId } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import {
 	and,
 	authenticatedAs,
@@ -15,6 +17,7 @@ import {
 import type { Definition } from "../../src/cli/schema";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
+import { surrealUrl, type TestSurreal } from "../helpers/db";
 import { withTestDb } from "./setup";
 
 const user = table("user", {
@@ -49,21 +52,35 @@ async function connect(
 	namespace: string,
 	database: string,
 	email: string,
-): Promise<Surreal> {
-	const surreal = new Surreal();
-	await surreal.connect(process.env.SURREAL_URL || "ws://localhost:8000");
-	await surreal.signin({
-		namespace,
-		database,
-		access: "account",
-		variables: { email, pass: "secret" },
-	});
+): Promise<TestSurreal> {
+	const surreal = await SurrealClient.connect(surrealUrl());
+	try {
+		await surreal.signin({
+			namespace: Namespace(namespace),
+			database: Database(database),
+			access: AccessName("account"),
+			variables: { email, pass: "secret" },
+		});
+	} catch (error) {
+		await surreal.close();
+		throw error;
+	}
 	return surreal;
 }
 
+/** The answer of a `SELECT title` query. */
+const Titles = Schema.Tuple([
+	Schema.Array(Schema.Struct({ title: Schema.String })),
+]);
+
+/** The answer of a `SELECT secret` query: the field may be hidden. */
+const Secrets = Schema.Tuple([
+	Schema.Array(Schema.Struct({ secret: Schema.optional(Schema.String) })),
+]);
+
 describe("Typed permissions (integration)", () => {
 	const getTestDb = withTestDb({ perTest: true });
-	const sessions: Surreal[] = [];
+	const sessions: TestSurreal[] = [];
 
 	afterEach(async () => {
 		await Promise.all(sessions.splice(0).map((s) => s.close()));
@@ -88,9 +105,10 @@ describe("Typed permissions (integration)", () => {
 			CREATE note:a SET title = 'A', owner = user:alice, secret = 'a-secret';
 			CREATE note:b SET title = 'B', owner = user:bob, secret = 'b-secret';
 		`);
-		const [ns, dbName] = await surreal
-			.query<[string, string]>("RETURN session::ns(); RETURN session::db()")
-			.then((r) => [r[0], r[1]] as const);
+		const [ns, dbName] = await surreal.query(
+			"RETURN session::ns(); RETURN session::db()",
+			{ decoder: Schema.Tuple([Schema.String, Schema.String]) },
+		);
 
 		const as = async (email: string) => {
 			const session = await connect(ns, dbName, email);
@@ -101,10 +119,10 @@ describe("Typed permissions (integration)", () => {
 	}
 
 	/** Read a field as the root session, to see what a blocked write left behind. */
-	async function titleOf(surreal: Surreal, id: string) {
-		const [rows] = await surreal.query<[{ title: string }[]]>(
-			`SELECT title FROM ${id}`,
-		);
+	async function titleOf(surreal: TestSurreal, id: string) {
+		const [rows] = await surreal.query(`SELECT title FROM ${id}`, {
+			decoder: Titles,
+		});
 		return rows[0]?.title;
 	}
 
@@ -160,12 +178,12 @@ describe("Typed permissions (integration)", () => {
 		const alice = await as("alice");
 		const bob = await as("bob");
 
-		const [[own]] = await alice.query<[{ secret?: string }[]]>(
-			"SELECT secret FROM note:a",
-		);
-		const [[other]] = await bob.query<[{ secret?: string }[]]>(
-			"SELECT secret FROM note:a",
-		);
+		const [[own]] = await alice.query("SELECT secret FROM note:a", {
+			decoder: Secrets,
+		});
+		const [[other]] = await bob.query("SELECT secret FROM note:a", {
+			decoder: Secrets,
+		});
 
 		expect(own?.secret).toBe("a-secret");
 		expect(other?.secret).toBeUndefined();
@@ -178,9 +196,9 @@ describe("Typed permissions (integration)", () => {
 		await alice.query("UPDATE note:a SET secret = 'forbidden'");
 		await alice.query("UPDATE note:a SET secret = 'allowed'");
 
-		const [rows] = await surreal.query<[{ secret: string }[]]>(
-			"SELECT secret FROM note:a",
-		);
+		const [rows] = await surreal.query("SELECT secret FROM note:a", {
+			decoder: Secrets,
+		});
 		expect(rows[0]?.secret).toBe("allowed");
 	});
 

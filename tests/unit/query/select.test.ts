@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal, Table } from "surrealdb";
+import { RecordId, Table } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	and,
@@ -31,7 +32,7 @@ describe("SELECT queries", () => {
 		author: t.record("user"),
 	});
 
-	const db = orm(new Surreal(), user, post);
+	const db = orm({} as SurrealConnection, user, post);
 
 	test("generates basic SELECT", () => {
 		const query = db.select("user");
@@ -233,7 +234,7 @@ describe("SELECT ORDER BY", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("generates ORDER BY with string field ASC", () => {
 		const query = db.select("user").orderBy("age", "ASC");
@@ -347,7 +348,7 @@ describe("SELECT GROUP BY", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	// A grouped SELECT needs a return() projection: `SELECT *` cannot be
 	// aggregated, so the server rejects a grouped query without one.
@@ -419,7 +420,7 @@ describe("SELECT SPLIT", () => {
 		scores: t.array(t.number()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("generates SPLIT with single field", () => {
 		const query = db.select("user").split("tags");
@@ -448,7 +449,7 @@ describe("SELECT FETCH", () => {
 		author: t.record("user"),
 	});
 
-	const db = orm(new Surreal(), user, post);
+	const db = orm({} as SurrealConnection, user, post);
 
 	test("generates FETCH with single field", () => {
 		const query = db.select("post").fetch("author");
@@ -491,7 +492,7 @@ describe("SELECT FETCH nested resolution", () => {
 		moment: t.date(),
 	});
 
-	const db = orm(new Surreal(), author, product, purchased);
+	const db = orm({} as SurrealConnection, author, product, purchased);
 
 	const authorRid = new RecordId("author", "alice");
 	const productRid = new RecordId("product", "widget");
@@ -615,7 +616,7 @@ describe("SELECT clause ordering", () => {
 		tags: t.array(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("emits clauses in correct SurrealQL order", () => {
 		// SPLIT and GROUP BY are mutually exclusive, so this uses SPLIT alone.
@@ -753,7 +754,7 @@ describe("SELECT compound WHERE", () => {
 		tags: t.array(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("standalone and() with two conditions", () => {
 		const query = db
@@ -885,7 +886,7 @@ describe("SELECT GROUP and SPLIT projections", () => {
 		tags: t.array(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("GROUP ALL renders row fields bare, never as $this", () => {
 		const sql = db

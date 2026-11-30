@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	displayContext,
@@ -16,7 +16,7 @@ describe("INSERT queries", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("generates INSERT with single record", () => {
 		const query = db.insert("user", {

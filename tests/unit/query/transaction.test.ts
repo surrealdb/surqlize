@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { orm, Transaction, t, table } from "../../../src";
 
 describe("Transaction", () => {
@@ -22,7 +22,7 @@ describe("Transaction", () => {
 
 	test("Orm has transaction method", () => {
 		const user = table("user", { name: t.string() });
-		const db = orm(new Surreal(), user);
+		const db = orm({} as SurrealConnection, user);
 
 		expect(db).toHaveProperty("transaction");
 		expect(typeof db.transaction).toBe("function");

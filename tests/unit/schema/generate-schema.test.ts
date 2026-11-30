@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import {
 	edge,
 	expr,
@@ -9,9 +8,12 @@ import {
 	table,
 	toSurql,
 } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 const sql = (...tables: unknown[]) =>
-	generateSchema(orm(new Surreal(), ...(tables as never[]))).statements.map(
+	generateSchema(orm(client, ...(tables as never[]))).statements.map(
 		(s) => s.sql,
 	);
 
@@ -109,7 +111,7 @@ describe("generateSchema", () => {
 			created: t.date().default(expr("time::now()")),
 			stamp: t.date().default(() => new Date()),
 		});
-		const { statements, skipped } = generateSchema(orm(new Surreal(), task));
+		const { statements, skipped } = generateSchema(orm(client, task));
 		expect(statements.map((s) => s.sql).slice(1)).toEqual([
 			"DEFINE FIELD OVERWRITE status ON TABLE task TYPE string DEFAULT 'open';",
 			"DEFINE FIELD OVERWRITE n ON TABLE task TYPE number DEFAULT 0;",
@@ -183,7 +185,7 @@ describe("generateSchema", () => {
 
 	test("tables are schemaless only when they say so, and if-not-exists leaves definitions", () => {
 		const user = table("user", { name: t.string() }).schemaless();
-		const db = orm(new Surreal(), user);
+		const db = orm(client, user);
 		const out = generateSchema(db, { mode: "if-not-exists" });
 		expect(out.statements.map((s) => s.sql)).toEqual([
 			"DEFINE TABLE IF NOT EXISTS user TYPE NORMAL SCHEMALESS;",
@@ -196,7 +198,7 @@ describe("generateSchema", () => {
 			name: t.object({ first: t.string() }),
 			tags: t.array(t.object({ k: t.string() })),
 		}).index("name_idx", { fields: ["name.first"] });
-		const names = generateSchema(orm(new Surreal(), user)).statements.map(
+		const names = generateSchema(orm(client, user)).statements.map(
 			(s) => `${s.kind}:${s.name}`,
 		);
 		expect(names).toEqual([
@@ -211,7 +213,7 @@ describe("generateSchema", () => {
 
 	test("toSurql is a file of statements, one per line", () => {
 		const user = table("user", { name: t.string() });
-		expect(toSurql(generateSchema(orm(new Surreal(), user)))).toBe(
+		expect(toSurql(generateSchema(orm(client, user)))).toBe(
 			"DEFINE TABLE OVERWRITE user TYPE NORMAL SCHEMAFULL;\nDEFINE FIELD OVERWRITE name ON TABLE user TYPE string;\n",
 		);
 	});

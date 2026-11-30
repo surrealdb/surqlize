@@ -1,4 +1,4 @@
-import { UnsuccessfulApiError } from "surrealdb";
+import { SurrealUnsuccessfulApiError } from "surrealdb";
 import type {
 	ApiEndpointSchema,
 	ApiMethodDef,
@@ -7,7 +7,11 @@ import type {
 } from "../schema/api";
 import type { AbstractType } from "../types";
 import { checkValue, throwIfInvalid } from "../validation.ts";
-import type { SurrealConnection } from "./request.ts";
+import {
+	callOptions,
+	type RequestOptions,
+	type SurrealHandle,
+} from "./request.ts";
 
 // ---------------------------------------------------------------------------
 // Type-level helpers
@@ -86,8 +90,8 @@ function isSuccess(status: number): boolean {
  * Created via `db.api()` on an {@link Orm} instance.
  *
  * A call whose status is outside 2xx rejects with the SDK's
- * `UnsuccessfulApiError`: its `response` holds the status, headers and the raw
- * body, which is not parsed against the declared response type.
+ * `SurrealUnsuccessfulApiError`, which holds the path, method, status, headers
+ * and the raw body, which is not parsed against the declared response type.
  *
  * @typeParam E - Tuple of {@link ApiEndpointSchema} types.
  */
@@ -95,9 +99,10 @@ export class ApiClient<E extends ApiEndpointSchema[] = ApiEndpointSchema[]> {
 	private schemas: Map<string, ApiMethods>;
 
 	constructor(
-		private readonly surreal: SurrealConnection,
+		private readonly surreal: SurrealHandle,
 		endpoints: E,
 		private readonly validate = false,
+		private readonly request: RequestOptions = {},
 	) {
 		this.schemas = new Map();
 		for (const ep of endpoints) {
@@ -137,18 +142,28 @@ export class ApiClient<E extends ApiEndpointSchema[] = ApiEndpointSchema[]> {
 				`request body for ${method.toUpperCase()} ${path}`,
 			);
 		}
-		const sdkApi = this.surreal.api();
-		const response = (await sdkApi.invoke(path, {
+		const response = await this.surreal.api().invoke(path, {
+			...callOptions(this.request),
 			method,
-			body,
-		})) as ApiResponse<unknown>;
+			...(body !== undefined ? { body } : {}),
+		});
 		// The declared response is the success type, so a failure body is left
 		// raw, in the error, instead of being parsed against it.
-		if (response.status !== undefined && !isSuccess(response.status)) {
-			throw new UnsuccessfulApiError(path, method, response);
+		if (!response.ok || !isSuccess(response.status)) {
+			throw new SurrealUnsuccessfulApiError({
+				path,
+				method,
+				status: response.status,
+				headers: response.headers,
+				body: response.body,
+			});
 		}
-		response.body = this.parseBody(response.body, path, method);
-		return response as ApiResponse<T>;
+		return {
+			status: response.status,
+			headers: { ...response.headers },
+			// Parsed against the declared response type when there is one.
+			body: this.parseBody(response.body, path, method) as T | undefined,
+		};
 	}
 
 	// -------------------------------------------------------------------

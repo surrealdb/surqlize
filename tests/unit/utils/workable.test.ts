@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { displayContext, orm, t, table } from "../../../src";
 import {
 	__ctx,
@@ -10,6 +9,9 @@ import {
 	sanitizeWorkable,
 	workableGet,
 } from "../../../src/utils/workable";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("isWorkable", () => {
 	test("returns true for objects with __ctx", () => {
@@ -76,7 +78,7 @@ describe("workableGet", () => {
 		const user = table("user", {
 			name: t.object({ first: t.string() }),
 		});
-		const db = orm(new Surreal(), user);
+		const db = orm(client, user);
 
 		const ctx = displayContext();
 
@@ -107,7 +109,7 @@ describe("workableGet", () => {
 	test("resolves a record-link field against the linked table schema", () => {
 		const designer = table("designer", { name: t.string() });
 		const product = table("product", { designer: t.record("designer") });
-		const db = orm(new Surreal(), designer, product);
+		const db = orm(client, designer, product);
 
 		// a workable representing a `record<designer>` reference
 		const link = {
@@ -122,7 +124,7 @@ describe("workableGet", () => {
 	});
 
 	test("an unregistered record-link table falls back to none", () => {
-		const db = orm(new Surreal(), table("a", { x: t.string() }));
+		const db = orm(client, table("a", { x: t.string() }));
 		const link = {
 			[__ctx]: { orm: db, id: Symbol() },
 			[__display]: () => "$this.ref",

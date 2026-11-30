@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { SurrealSession } from "surrealdb";
-import { t, table } from "../../../src";
+import { type SurrealConnection, t, table } from "../../../src";
 import {
 	type AppliedMigration,
 	applied,
@@ -30,17 +29,26 @@ function session(replies: Record<string, unknown> = {}) {
 	const calls: Call[] = [];
 
 	const surreal = {
-		query: async (sql: string, bindings?: Record<string, unknown>) => {
-			calls.push({ sql, bindings });
+		query: async (
+			sql: string,
+			options?: { bindings?: Record<string, unknown> },
+		) => {
+			calls.push({ sql, bindings: options?.bindings });
 
 			for (const [match, reply] of Object.entries(replies)) {
 				if (sql.includes(match)) return reply;
 			}
 
+			// CREATE answers the records it made, as the server does
+			if (sql.startsWith("CREATE")) {
+				const migration = options?.bindings?.migration as object;
+				return [[{ id: "surqlize_migrations:new", ...migration }]];
+			}
+
 			// INFO FOR DB and INFO FOR TABLE both come back as a single result
 			return [{}];
 		},
-	} as unknown as SurrealSession;
+	} as unknown as SurrealConnection;
 
 	return { surreal, calls, sql: () => calls.map((c) => c.sql) };
 }

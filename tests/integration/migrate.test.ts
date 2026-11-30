@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { t, table } from "../../src";
 import {
 	applied,
@@ -9,6 +10,26 @@ import {
 } from "../../src/migrator/migrate";
 import { access } from "../../src/schema/ddl/entities";
 import { withTestDb } from "./setup";
+
+/** The answer of `INFO FOR TABLE`, as far as these tests read it. */
+const TableInfo = Schema.Tuple([
+	Schema.Struct({ fields: Schema.Record(Schema.String, Schema.String) }),
+]);
+
+/** The answer of `INFO FOR DB`, as far as these tests read it. */
+const DbAccesses = Schema.Tuple([
+	Schema.Struct({ accesses: Schema.Record(Schema.String, Schema.String) }),
+]);
+
+/** The rows of `SELECT displayName FROM account`. */
+const DisplayNames = Schema.Tuple([
+	Schema.Array(Schema.Struct({ displayName: Schema.String })),
+]);
+
+/** The rows of `SELECT username FROM account`. */
+const Usernames = Schema.Tuple([
+	Schema.Array(Schema.Struct({ username: Schema.String })),
+]);
 
 describe("Applying and reversing migrations", () => {
 	const db = withTestDb({ perTest: true });
@@ -32,9 +53,9 @@ describe("Applying and reversing migrations", () => {
 		expect(applied1?.up.length).toBeGreaterThan(0);
 		expect(applied1?.checksum).toBe(checksum(applied1?.up ?? []));
 
-		const [info] = await db().surreal.query<[{ fields: object }]>(
-			"INFO FOR TABLE user;",
-		);
+		const [info] = await db().surreal.query("INFO FOR TABLE user;", {
+			decoder: TableInfo,
+		});
 		expect(Object.keys(info.fields)).toContain("name");
 	});
 
@@ -81,9 +102,9 @@ describe("Applying and reversing migrations", () => {
 		const undone = await rollback(db().surreal);
 		expect(undone).not.toBeNull();
 
-		const [info] = await db().surreal.query<[{ fields: object }]>(
-			"INFO FOR TABLE user;",
-		);
+		const [info] = await db().surreal.query("INFO FOR TABLE user;", {
+			decoder: TableInfo,
+		});
 		expect(Object.keys(info.fields)).not.toContain("age");
 		expect(await applied(db().surreal)).toHaveLength(1);
 	});
@@ -99,7 +120,7 @@ describe("Applying and reversing migrations", () => {
 		const history = await applied(db().surreal);
 		await db().surreal.query(
 			`UPDATE $id SET up = ["DEFINE TABLE tampered SCHEMAFULL;"];`,
-			{ id: history[0]?.id },
+			{ bindings: { id: history[0]?.id } },
 		);
 
 		expect(rollback(db().surreal)).rejects.toThrow(
@@ -115,15 +136,17 @@ describe("Applying and reversing migrations", () => {
 			table("account", { displayName: t.string().was("username") }),
 		]);
 
-		const [renamed] = await db().surreal.query<[{ displayName: string }[]]>(
+		const [renamed] = await db().surreal.query(
 			"SELECT displayName FROM account;",
+			{ decoder: DisplayNames },
 		);
 		expect(renamed[0]?.displayName).toBe("alice");
 
 		await rollback(db().surreal);
 
-		const [restored] = await db().surreal.query<[{ username: string }[]]>(
+		const [restored] = await db().surreal.query(
 			"SELECT username FROM account;",
+			{ decoder: Usernames },
 		);
 		expect(restored[0]?.username).toBe("alice");
 	});
@@ -149,25 +172,21 @@ describe("Access keys", () => {
 		// '[REDACTED]' in its place, and the refusal to roll back a removal below
 		// rests on that text, so it is asserted here on every server in the
 		// matrix: a server that said something else would fail here, by name.
-		const [info] =
-			await db().surreal.query<[{ accesses: Record<string, string> }]>(
-				"INFO FOR DB;",
-			);
+		const [info] = await db().surreal.query("INFO FOR DB;", {
+			decoder: DbAccesses,
+		});
 		expect(info.accesses.jw).toContain("DEFINE ACCESS jw");
 		expect(info.accesses.jw).not.toContain(KEY);
 		expect(info.accesses.jw).toContain("[REDACTED]");
 
-		const [rows] = await db().surreal.query<[unknown[]]>(
-			"SELECT * FROM _migrations;",
-		);
+		const [rows] = await db().surreal.query("SELECT * FROM _migrations;");
 		expect(JSON.stringify(rows)).not.toContain(KEY);
 
 		// And a record of it that carries no key still rolls back
 		await rollback(db().surreal);
-		const [after] =
-			await db().surreal.query<[{ accesses: Record<string, string> }]>(
-				"INFO FOR DB;",
-			);
+		const [after] = await db().surreal.query("INFO FOR DB;", {
+			decoder: DbAccesses,
+		});
 		expect(after.accesses).toEqual({});
 	});
 
@@ -180,10 +199,9 @@ describe("Access keys", () => {
 
 		// What `--remove-missing` does to an access the schema stopped declaring
 		await migrate(db().surreal, [bearer], { removeMissing: true });
-		const [removed] =
-			await db().surreal.query<[{ accesses: Record<string, string> }]>(
-				"INFO FOR DB;",
-			);
+		const [removed] = await db().surreal.query("INFO FOR DB;", {
+			decoder: DbAccesses,
+		});
 		expect(Object.keys(removed.accesses)).toEqual(["grants"]);
 
 		const before = await applied(db().surreal);
@@ -195,10 +213,9 @@ describe("Access keys", () => {
 
 		// Nothing was replayed: the access is still gone, so no token can be
 		// signed with the text the server shows in its place
-		const [after] =
-			await db().surreal.query<[{ accesses: Record<string, string> }]>(
-				"INFO FOR DB;",
-			);
+		const [after] = await db().surreal.query("INFO FOR DB;", {
+			decoder: DbAccesses,
+		});
 		expect(Object.keys(after.accesses)).toEqual(["grants"]);
 		expect(await applied(db().surreal)).toEqual(before);
 	});
@@ -208,18 +225,19 @@ describe("Access keys", () => {
 
 		// Rewrite the history as the older code wrote it for a removal: the stored
 		// text, hidden keys and all, as the way back
-		const [info] =
-			await db().surreal.query<[{ accesses: Record<string, string> }]>(
-				"INFO FOR DB;",
-			);
+		const [info] = await db().surreal.query("INFO FOR DB;", {
+			decoder: DbAccesses,
+		});
 		const up = ["REMOVE ACCESS jw ON DATABASE;"];
 		await db().surreal.query("DELETE _migrations;");
 		await db().surreal.query("CREATE _migrations CONTENT $row;", {
-			row: {
-				appliedAt: new Date().toISOString(),
-				up,
-				down: [`${info.accesses.jw};`],
-				checksum: checksum(up),
+			bindings: {
+				row: {
+					appliedAt: new Date().toISOString(),
+					up,
+					down: [`${info.accesses.jw};`],
+					checksum: checksum(up),
+				},
 			},
 		});
 		await db().surreal.query(up.join("\n"));
@@ -228,10 +246,9 @@ describe("Access keys", () => {
 			/cannot be rolled back.*\bjw\b/,
 		);
 
-		const [after] =
-			await db().surreal.query<[{ accesses: Record<string, string> }]>(
-				"INFO FOR DB;",
-			);
+		const [after] = await db().surreal.query("INFO FOR DB;", {
+			decoder: DbAccesses,
+		});
 		expect(Object.keys(after.accesses)).toEqual(["grants"]);
 	});
 });

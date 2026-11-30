@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal, type SurrealSession } from "surrealdb";
-import { DuplicateSurrealError, orm, t, table } from "../../../src";
+import { SurrealQueryError } from "surrealdb";
+import {
+	DuplicateSurrealError,
+	orm,
+	type SurrealConnection,
+	t,
+	table,
+} from "../../../src";
 
 const user = table("user", { name: t.string() });
 
@@ -9,15 +15,17 @@ const emptySubject = (statement: string) =>
 	new Error(`Cannot execute ${statement} statement using value: {  }`);
 
 /**
- * A connection from "another copy" of the SDK: it is not an instance of the
- * `SurrealSession` Surqlize imports, so it behaves as a duplicate install does.
+ * A connection from "another copy" of the SDK: it fails with errors that are
+ * not instances of the classes Surqlize imports, as a duplicate install does.
  */
 function foreignSurreal(error: Error) {
 	return {
 		query: () => Promise.reject(error),
 		transaction: () => Promise.reject(error),
+		withTransaction: () => Promise.reject(error),
 		live: () => Promise.reject(error),
-	} as unknown as SurrealSession;
+		liveOf: () => Promise.reject(error),
+	} as unknown as SurrealConnection;
 }
 
 describe("duplicate surrealdb installs", () => {
@@ -63,10 +71,14 @@ describe("duplicate surrealdb installs", () => {
 	});
 
 	test("the empty-subject error from a genuine connection is left alone", async () => {
-		const surreal = new Surreal();
-		const original = emptySubject("CREATE");
-		surreal.query = (() => Promise.reject(original)) as never;
-		const db = orm(surreal, user);
+		// A genuine connection fails with the SDK's own error classes.
+		const original = new SurrealQueryError({
+			code: -32000,
+			message: "Cannot execute CREATE statement using value: {  }",
+			details: undefined,
+			statement: undefined,
+		});
+		const db = orm(foreignSurreal(original), user);
 		await expect(db.select("user").execute()).rejects.toBe(original);
 	});
 });

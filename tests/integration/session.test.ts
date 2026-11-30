@@ -1,9 +1,17 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { Surreal, Uuid } from "surrealdb";
+import { Schema } from "effect";
+import { AccessName, Database, Namespace, Uuid } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import { __type, orm, session, table, where } from "../../src";
 import { defineTable } from "../../src/schema/ddl/define";
 import type { AbstractType } from "../../src/types";
-import { atLeast, serverVersion } from "../helpers/db";
+import {
+	atLeast,
+	connectSurreal,
+	serverVersion,
+	surrealUrl,
+	type TestSurreal,
+} from "../helpers/db";
 import { withTestDb } from "./setup";
 
 /**
@@ -14,8 +22,6 @@ import { withTestDb } from "./setup";
  * are seen: a system user in a database, a record user in the same one, and a
  * system user who has selected no namespace or database.
  */
-
-const URL_ = process.env.SURREAL_URL || "ws://localhost:8000";
 
 // What a session holds was observed on 3.2.3, so this runs from there.
 const observed = atLeast(await serverVersion(), 3, 2);
@@ -37,9 +43,6 @@ interface Read {
 	value: Record<string, unknown>;
 	functions: Record<string, unknown>;
 }
-
-/** A workable to build the functions against: only their types are read. */
-const source = orm(new Surreal()).value(1);
 
 /** The type a rule is rendered with for `$session`, taken from a rule as it runs. */
 function declaredSession(): AbstractType {
@@ -73,65 +76,61 @@ describe.skipIf(!observed)(
 			},
 		});
 
-		const open: Surreal[] = [];
+		const open: TestSurreal[] = [];
 		afterAll(async () => {
 			await Promise.all(open.map((s) => s.close()));
 		});
 
-		/** A new connection, signed in by `signin`. */
-		async function connect(
-			signin: (surreal: Surreal) => Promise<unknown>,
-		): Promise<Surreal> {
-			const surreal = new Surreal();
-			await surreal.connect(URL_);
-			await signin(surreal);
+		/** The system user of the test, which is already in the database. */
+		const asSystemUser = () => getTestDb().surreal;
+
+		/** Alice, signed in through the access method, on a new connection. */
+		async function asRecordUser(): Promise<TestSurreal> {
+			const [namespace, database] = await asSystemUser().query(
+				"RETURN session::ns(); RETURN session::db()",
+				{ decoder: Schema.Tuple([Schema.String, Schema.String]) },
+			);
+
+			const surreal = await SurrealClient.connect(surrealUrl());
+			open.push(surreal);
+			await surreal.signin({
+				namespace: Namespace(namespace),
+				database: Database(database),
+				access: AccessName("account"),
+				variables: { email: "alice" },
+			});
+			return surreal;
+		}
+
+		/** The system user, with no namespace or database selected. */
+		async function asBareUser(): Promise<TestSurreal> {
+			const surreal = await connectSurreal();
 			open.push(surreal);
 			return surreal;
 		}
 
-		/** The system user of the test, which is already in the database. */
-		const asSystemUser = () => getTestDb().surreal;
-
-		/** Alice, signed in through the access method. */
-		async function asRecordUser(): Promise<Surreal> {
-			const [namespace, database] = await asSystemUser()
-				.query<[string, string]>("RETURN session::ns(); RETURN session::db()")
-				.then((r) => [r[0], r[1]] as const);
-
-			return connect((surreal) =>
-				surreal.signin({
-					namespace,
-					database,
-					access: "account",
-					variables: { email: "alice" },
-				}),
-			);
-		}
-
-		/** The system user, with no namespace or database selected. */
-		const asBareUser = () =>
-			connect((surreal) =>
-				surreal.signin({ username: "root", password: "root" }),
-			);
-
 		/** Read `$session` and every `session::` function, in one session. */
-		async function read(connection: Surreal): Promise<Read> {
-			const [value] =
-				await connection.query<[Record<string, unknown>]>("RETURN $session;");
+		async function read(connection: TestSurreal): Promise<Read> {
+			const [value] = await connection.query("RETURN $session;", {
+				decoder: Schema.Tuple([Schema.Record(Schema.String, Schema.Unknown)]),
+			});
 
 			const functions: Record<string, unknown> = {};
 			for (const name of FUNCTIONS) {
-				[functions[name]] = await connection.query<[unknown]>(
+				[functions[name]] = await connection.query(
 					`RETURN session::${name}();`,
 				);
 			}
 
-			return { value, functions };
+			return { value: { ...value }, functions };
 		}
 
 		/** Every value is what its declared type says it is. */
 		function expectDeclared(result: Read) {
 			expect(declaredSession().validate(result.value)).toBe(true);
+
+			// A workable to build the functions against: only their types are read
+			const source = orm(asSystemUser()).value(1);
 
 			for (const name of FUNCTIONS) {
 				const type = session[name](source)[__type];

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	and,
@@ -26,7 +26,7 @@ describe("KNN operator (vector fields)", () => {
 		tags: t.array(t.string()),
 	});
 
-	const db = orm(new Surreal(), doc);
+	const db = orm({} as SurrealConnection, doc);
 
 	test("where(knn) renders the metric form <|k,METRIC|> with the query bound", () => {
 		const q = db

@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { GeometryPoint, Surreal } from "surrealdb";
+import { GeometryPoint } from "surrealdb";
 import { __display, displayContext, geo, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Geo functions", () => {
 	const location = table("location", {
@@ -11,7 +14,7 @@ describe("Geo functions", () => {
 		area: t.string(),
 	});
 
-	const db = orm(new Surreal(), location);
+	const db = orm(client, location);
 
 	test("geo.area() generates geo::area", () => {
 		const query = db.select("location").return((loc) => ({

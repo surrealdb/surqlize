@@ -3,7 +3,7 @@ import { expectCompletions, warmCompletions } from "./harness";
 
 const SCHEMA = `
 import { orm, t, table } from "./src";
-import { Surreal } from "surrealdb";
+import type { testClient } from "./tests/unit/client";
 
 const designer = table("designer", { displayName: t.string() });
 const product = table("product", {
@@ -19,7 +19,8 @@ const user = table("user", {
 });
 const post = table("post", { title: t.string() });
 
-const db = orm(new Surreal(), designer, product, user, post);
+declare const client: Awaited<ReturnType<typeof testClient>>;
+const db = orm(client, designer, product, user, post);
 void [db];
 `;
 

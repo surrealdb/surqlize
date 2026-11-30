@@ -1,13 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
-	LiveSubscriptionError,
-	NotFoundError,
+	LiveQueryId,
 	RecordId,
-	type LiveSubscription as SdkLiveSubscription,
-	Surreal,
-	type SurrealSession,
+	SurrealLiveClosedError,
+	SurrealNotFoundError,
 	Table,
 } from "surrealdb";
+import type { LiveSubscription as SdkLiveSubscription } from "surrealdb/promise";
 import {
 	__display,
 	and,
@@ -16,6 +15,7 @@ import {
 	OrmError,
 	or,
 	orm,
+	type SurrealConnection,
 	t,
 	table,
 } from "../../../src";
@@ -37,7 +37,7 @@ describe("LIVE SELECT queries", () => {
 		author: t.record("user"),
 	});
 
-	const db = orm(new Surreal(), user, post);
+	const db = orm({} as SurrealConnection, user, post);
 
 	test("generates basic LIVE SELECT", () => {
 		const query = db.live("user");
@@ -144,7 +144,7 @@ describe("LIVE SELECT with a match or KNN predicate", () => {
 		"a@@b": t.string(),
 	});
 
-	const db = orm(new Surreal(), doc);
+	const db = orm({} as SurrealConnection, doc);
 
 	test("a full-text match in the callback form is refused", () => {
 		expect(() => db.live("doc").where((d) => d.body.search("rust"))).toThrow(
@@ -259,19 +259,58 @@ describe("LIVE SELECT registration", () => {
 
 	/** A session whose managed `live()` settles as given. */
 	function liveSession(outcome: () => Promise<unknown>) {
-		return { live: outcome } as unknown as SurrealSession;
+		return {
+			live: outcome,
+			withTransaction: () => Promise.reject(new Error("unused")),
+		} as unknown as SurrealConnection;
 	}
 
-	test("surfaces the server's error, not the SDK's generic wrapper", async () => {
-		const cause = new NotFoundError({
+	/** A subscription as the facade gives it, yielding `events` and then `end`. */
+	function sdkSubscription(
+		events: unknown[],
+		end?: unknown,
+		kill: () => Promise<void> = () => Promise.resolve(),
+	) {
+		return {
+			id: async () => LiveQueryId("q1"),
+			ids: async function* () {
+				yield LiveQueryId("q1");
+			},
+			kill,
+			async *[Symbol.asyncIterator]() {
+				yield* events;
+				if (end !== undefined) throw end;
+			},
+		} as unknown as SdkLiveSubscription<unknown>;
+	}
+
+	const notFound = () =>
+		new SurrealNotFoundError({
+			code: -32000,
 			message: "The table 'user' does not exist",
-		} as never);
+			details: undefined,
+			statement: undefined,
+		});
+
+	test("rejects with the server's error", async () => {
+		const error = notFound();
 		const db = orm(
-			liveSession(() => Promise.reject(new LiveSubscriptionError(cause))),
+			liveSession(() => Promise.reject(error)),
 			user,
 		);
 
-		// The wrapper's own message is only "Live subscription failed to listen".
+		await expect(db.live("user").execute()).rejects.toBe(error);
+	});
+
+	test("surfaces the cause of a closed live query, not the SDK's wrapper", async () => {
+		const cause = notFound();
+		const db = orm(
+			liveSession(() =>
+				Promise.reject(new SurrealLiveClosedError({ reason: "killed", cause })),
+			),
+			user,
+		);
+
 		await expect(db.live("user").execute()).rejects.toBe(cause);
 	});
 
@@ -285,18 +324,48 @@ describe("LIVE SELECT registration", () => {
 		await expect(db.live("user").execute()).rejects.toBe(error);
 	});
 
+	test("a managed subscription has the id the SDK gives", async () => {
+		const db = orm(
+			liveSession(() => Promise.resolve(sdkSubscription([]))),
+			user,
+		);
+
+		const sub = await db.live("user");
+		expect(sub.id).toBe(LiveQueryId("q1"));
+		expect(sub.isManaged).toBe(true);
+		expect(sub.isAlive).toBe(true);
+	});
+
+	test("events become messages, and a restart's gap is skipped", async () => {
+		const id = new RecordId("user", "a");
+		const sub = new LiveSubscription(
+			sdkSubscription([
+				{ action: "CREATE", id, value: { name: "a" } },
+				{ action: "GAP" },
+				{ action: "DELETE", id, value: { name: "a" } },
+			]),
+			(value) => value,
+			LiveQueryId("q1"),
+			true,
+		);
+		const seen: unknown[] = [];
+		for await (const message of sub) seen.push(message);
+
+		expect(seen).toEqual([
+			{ action: "CREATE", recordId: id, value: { name: "a" } },
+			{ action: "DELETE", recordId: id, value: { name: "a" } },
+		]);
+		expect(sub.isAlive).toBe(false);
+	});
+
 	test("stop() does not leave an unhandled rejection when kill() fails", async () => {
 		const unhandled: unknown[] = [];
 		const onUnhandled = (reason: unknown) => unhandled.push(reason);
 		process.on("unhandledRejection", onUnhandled);
 		try {
-			const inner = {
-				id: undefined,
-				isAlive: true,
-				isManaged: true,
-				subscribe: () => () => {},
-				kill: () => Promise.reject(new Error("connection is gone")),
-			};
+			const inner = sdkSubscription([], undefined, () =>
+				Promise.reject(new Error("connection is gone")),
+			);
 			const db = orm(
 				liveSession(() => Promise.resolve(inner)),
 				user,
@@ -313,29 +382,12 @@ describe("LIVE SELECT registration", () => {
 		}
 	});
 
-	/**
-	 * A killed SDK subscription. Its `subscribe()` is the SDK's: an async loop with
-	 * no `catch`, which rejects because iterating a killed subscription throws.
-	 */
-	function killedSdkSubscription() {
-		return {
-			id: undefined,
-			isAlive: false,
-			isManaged: true,
-			kill: () => Promise.resolve(),
-			subscribe(this: unknown, handler: (message: unknown) => void) {
-				void (async () => {
-					for await (const message of this as AsyncIterable<unknown>) {
-						handler(message);
-					}
-				})();
-				return () => {};
-			},
-			[Symbol.asyncIterator]() {
-				throw new LiveSubscriptionError("Subscription has been killed");
-			},
-		};
-	}
+	/** A subscription the server killed: its loop ends with `SurrealLiveClosedError`. */
+	const killed = () =>
+		sdkSubscription(
+			[],
+			new SurrealLiveClosedError({ reason: "killed", cause: undefined }),
+		);
 
 	test("subscribe() on a killed subscription raises no unhandled rejection", async () => {
 		const unhandled: unknown[] = [];
@@ -343,27 +395,94 @@ describe("LIVE SELECT registration", () => {
 		process.on("unhandledRejection", onUnhandled);
 		try {
 			const sub = new LiveSubscription(
-				killedSdkSubscription() as unknown as SdkLiveSubscription<unknown>,
+				killed(),
 				(value) => value,
+				LiveQueryId("q1"),
+				true,
 			);
-			sub.subscribe(() => {})();
+			const seen: unknown[] = [];
+			sub.subscribe((message) => seen.push(message));
 			await new Promise((resolve) => setTimeout(resolve, 25));
 
 			expect(unhandled).toEqual([]);
+			expect(seen).toEqual([{ action: "KILLED" }]);
 		} finally {
 			process.off("unhandledRejection", onUnhandled);
 		}
 	});
 
-	test("iterating a killed subscription ends at once, without throwing", async () => {
+	test("a subscription the server killed ends with a KILLED message", async () => {
 		const sub = new LiveSubscription(
-			killedSdkSubscription() as unknown as SdkLiveSubscription<unknown>,
+			killed(),
 			(value) => value,
+			LiveQueryId("q1"),
+			true,
+		);
+		const seen: unknown[] = [];
+		for await (const message of sub) seen.push(message);
+
+		expect(seen).toEqual([{ action: "KILLED" }]);
+		expect(sub.isAlive).toBe(false);
+		// Once it is over, nothing more is delivered.
+		for await (const message of sub) seen.push(message);
+		expect(seen).toHaveLength(1);
+	});
+
+	test("kill() with a handler still subscribed raises nothing", async () => {
+		const scheduled: (() => void)[] = [];
+		const original = globalThis.queueMicrotask;
+		globalThis.queueMicrotask = (callback) => {
+			scheduled.push(callback);
+		};
+		try {
+			let interrupt: (error: unknown) => void = () => {};
+			const inner = {
+				id: async () => LiveQueryId("q1"),
+				ids: async function* () {},
+				kill: async () => interrupt(new Error("The call was interrupted.")),
+				[Symbol.asyncIterator]: () => ({
+					next: () =>
+						new Promise((_, reject) => {
+							interrupt = reject;
+						}),
+				}),
+			} as unknown as SdkLiveSubscription<unknown>;
+			const sub = new LiveSubscription(
+				inner,
+				(value) => value,
+				LiveQueryId("q1"),
+				true,
+			);
+			sub.subscribe(() => {});
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			await sub.kill();
+			await new Promise((resolve) => setTimeout(resolve, 25));
+
+			expect(scheduled).toEqual([]);
+			expect(sub.isAlive).toBe(false);
+		} finally {
+			globalThis.queueMicrotask = original;
+		}
+	});
+
+	test("a query that is not restarted ends quietly with its connection", async () => {
+		const sub = new LiveSubscription(
+			sdkSubscription(
+				[],
+				new SurrealLiveClosedError({
+					reason: "disconnected",
+					cause: undefined,
+				}),
+			),
+			(value) => value,
+			LiveQueryId("q1"),
+			false,
 		);
 		const seen: unknown[] = [];
 		for await (const message of sub) seen.push(message);
 
 		expect(seen).toEqual([]);
+		expect(sub.isAlive).toBe(false);
 	});
 
 	test("an error from a live stream is rethrown, not dropped", async () => {
@@ -371,16 +490,6 @@ describe("LIVE SELECT registration", () => {
 		// while the subscription is alive is a real error, so it is rethrown as an
 		// uncaught exception, as an EventEmitter 'error' is with no listener.
 		const error = new Error("stream broke");
-		const alive = {
-			id: undefined,
-			isAlive: true,
-			isManaged: true,
-			kill: () => Promise.resolve(),
-			subscribe: () => () => {},
-			[Symbol.asyncIterator]: () => ({
-				next: () => Promise.reject(error),
-			}),
-		};
 		// The rethrow is scheduled with queueMicrotask. Capture it, rather than letting
 		// it fail this test as an uncaught exception, and check what it throws.
 		const scheduled: (() => void)[] = [];
@@ -390,8 +499,10 @@ describe("LIVE SELECT registration", () => {
 		};
 		try {
 			new LiveSubscription(
-				alive as unknown as SdkLiveSubscription<unknown>,
+				sdkSubscription([], error),
 				(value) => value,
+				LiveQueryId("q1"),
+				true,
 			).subscribe(() => {});
 			await new Promise((resolve) => setTimeout(resolve, 25));
 

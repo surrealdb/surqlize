@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { NotFoundError, RecordId, Surreal } from "surrealdb";
+import { RecordId, SurrealNotFoundError } from "surrealdb";
 import {
 	type LiveMessage,
 	type LiveSubscription,
@@ -7,6 +7,7 @@ import {
 	t,
 	table,
 } from "../../src";
+import { connectSurreal, surrealUrl, type TestSurreal } from "../helpers/db";
 import { startProxy } from "../helpers/proxy";
 import { withTestDb } from "./setup";
 
@@ -20,10 +21,7 @@ import { withTestDb } from "./setup";
 function change<T>(message: LiveMessage<T> | undefined) {
 	expect(message).toBeDefined();
 	expect(message?.action).not.toBe("KILLED");
-	return message as Extract<
-		LiveMessage<T>,
-		{ action: "CREATE" | "UPDATE" | "DELETE" }
-	>;
+	return message as Exclude<LiveMessage<T>, { action: "KILLED" }>;
 }
 
 /** Reject if `promise` does not settle within `ms`, so a missing live
@@ -257,7 +255,7 @@ describe("Live query integration tests", () => {
 	}, 15_000);
 
 	describe("registration failures", () => {
-		test("a table that does not exist rejects with the server's NotFoundError", async () => {
+		test("a table that does not exist rejects with the server's SurrealNotFoundError", async () => {
 			const { db } = getTestDb();
 
 			// `post` and `user` are defined by setup; this one is not.
@@ -269,7 +267,7 @@ describe("Live query integration tests", () => {
 					(e: unknown) => e,
 				);
 
-			expect(error).toBeInstanceOf(NotFoundError);
+			expect(error).toBeInstanceOf(SurrealNotFoundError);
 			expect((error as Error).message).toMatch(/does not exist/);
 		}, 15_000);
 	});
@@ -374,9 +372,13 @@ describe("Live query integration tests", () => {
 		const account = table("user", { name: t.string(), age: t.number() });
 
 		/** Wait for `predicate`, polling every 25ms. */
-		async function waitFor(predicate: () => boolean, ms: number, what: string) {
+		async function waitFor(
+			predicate: () => boolean | Promise<boolean>,
+			ms: number,
+			what: string,
+		) {
 			const deadline = performance.now() + ms;
-			while (!predicate()) {
+			while (!(await predicate())) {
 				if (performance.now() > deadline) throw new Error(`timed out: ${what}`);
 				await Bun.sleep(25);
 			}
@@ -384,19 +386,19 @@ describe("Live query integration tests", () => {
 
 		test("a managed subscription keeps delivering after the connection drops and returns", async () => {
 			const { surreal } = getTestDb();
-			const proxy = startProxy(
-				process.env.SURREAL_URL || "ws://localhost:8000",
-			);
-			const flaky = new Surreal();
+			const namespace = await surreal.namespace();
+			const database = await surreal.database();
+			if (!namespace || !database) {
+				throw new Error("The test's session has no namespace or database");
+			}
+			const proxy = startProxy(surrealUrl());
+			let flaky: TestSurreal | undefined;
 
 			try {
-				await flaky.connect(proxy.url);
-				await flaky.signin({ username: "root", password: "root" });
-				await flaky.use({
-					namespace: surreal.namespace,
-					database: surreal.database,
-				});
-				const db = orm(flaky, account);
+				// The client signs in again by itself once it has reconnected
+				flaky = await connectSurreal({ url: proxy.url, namespace, database });
+				const client = flaky;
+				const db = orm(client, account);
 
 				const sub = await db.live("user").where((u) => u.age.gte(18));
 				expect(sub.isManaged).toBe(true);
@@ -417,18 +419,17 @@ describe("Live query integration tests", () => {
 
 				proxy.sever();
 				await waitFor(
-					() => flaky.status !== "connected",
+					async () => (await client.status()) !== "connected",
 					10_000,
 					"to notice the drop",
 				);
 				await waitFor(
-					() => flaky.status === "connected",
+					async () => (await client.status()) === "connected",
 					20_000,
 					"to reconnect",
 				);
 
 				// Registering again is asynchronous, so keep writing until it is up.
-				// (An SDK query is lazy: it is only sent once it is awaited.)
 				const deadline = performance.now() + 20_000;
 				for (let n = 0; !received.some((id) => id.startsWith("after_")); n++) {
 					if (performance.now() > deadline) {
@@ -445,7 +446,7 @@ describe("Live query integration tests", () => {
 				expect(sub.id.toString()).not.toBe(idBefore);
 				await sub.kill();
 			} finally {
-				await flaky.close();
+				await flaky?.close();
 				proxy.stop();
 			}
 		}, 60_000);

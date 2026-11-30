@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { type RecordId, Surreal } from "surrealdb";
+import type { RecordId } from "surrealdb";
 import { __display, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 /**
  * `delete().return("after")` types its result as one NONE per deleted record,
@@ -20,7 +23,7 @@ type ResultOf<Q> = Q extends { execute(): Promise<infer R> } ? R : never;
 type Elem<R> = R extends (infer E)[] ? E : never;
 
 const user = table("user", { name: t.string(), age: t.number() });
-const db = orm(new Surreal(), user);
+const db = orm(client, user);
 
 describe("delete().return(mode) result types", () => {
 	const render = (query: unknown) =>

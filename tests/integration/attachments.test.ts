@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { t, table } from "../../src";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
@@ -147,9 +148,11 @@ describe("Indexes and events", () => {
 		await apply([post]);
 		await db().surreal.query("CREATE post:1 SET title = 'hi';");
 
-		const [rows] = await db().surreal.query<[{ seen: boolean }[]]>(
-			"SELECT seen FROM post;",
-		);
+		const [rows] = await db().surreal.query("SELECT seen FROM post;", {
+			decoder: Schema.Tuple([
+				Schema.Array(Schema.Struct({ seen: Schema.Boolean })),
+			]),
+		});
 		expect(rows[0]?.seen).toBe(true);
 	});
 

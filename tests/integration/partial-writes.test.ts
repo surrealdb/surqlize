@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, type Surreal } from "surrealdb";
+import { Schema } from "effect";
+import { RecordId } from "surrealdb";
 import {
 	edge,
 	orm,
@@ -8,6 +9,7 @@ import {
 	table,
 	ValidationError,
 } from "../../src";
+import type { TestSurreal } from "../helpers/db";
 import { withTestDb } from "./setup";
 
 // `email` is required and `nickname` is optional. `role` and `joined` have
@@ -27,17 +29,19 @@ const knows = edge("member", "knows", "member", {
 });
 
 /** SurrealDB 3 rejects reads from a table that does not exist yet. */
-async function defineTables({ surreal }: { surreal: Surreal }) {
+async function defineTables({ surreal }: { surreal: TestSurreal }) {
 	await surreal.query(
 		"DEFINE TABLE IF NOT EXISTS member; DEFINE TABLE IF NOT EXISTS knows;",
 	);
 }
 
 /** Read a record exactly as stored, bypassing the ORM's parse. */
-async function stored(surreal: Surreal, id: string) {
-	const [rows] = await surreal.query<[Record<string, unknown>[]]>(
-		`SELECT * FROM ${id}`,
-	);
+async function stored(surreal: TestSurreal, id: string) {
+	const [rows] = await surreal.query(`SELECT * FROM ${id}`, {
+		decoder: Schema.Tuple([
+			Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+		]),
+	});
 	return rows[0];
 }
 

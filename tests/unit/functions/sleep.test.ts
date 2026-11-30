@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, sleep, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Sleep function", () => {
 	const user = table("user", {
 		delay: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("sleep() generates sleep", () => {
 		const query = db.select("user").return((user) => ({

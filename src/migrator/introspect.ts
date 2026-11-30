@@ -1,4 +1,5 @@
-import type { SurrealSession } from "surrealdb";
+import { OrmError } from "../error";
+import type { AnyConnection } from "../query/request";
 import type { EntityKind } from "../schema/ddl/entities";
 
 /** A table as the database currently has it, with its definitions verbatim. */
@@ -67,9 +68,10 @@ export const MIGRATIONS_TABLE = "_migrations";
  * @returns Every table, with its fields, indexes and events
  */
 export async function introspect(
-	surreal: SurrealSession,
+	surreal: AnyConnection,
 ): Promise<CurrentSchema> {
-	const [dbInfo] = await surreal.query<[DbInfo]>("INFO FOR DB;");
+	const [dbAnswer] = await surreal.query("INFO FOR DB;");
+	const dbInfo: DbInfo = definitions(dbAnswer, "INFO FOR DB");
 	const tableNames = Object.keys(dbInfo?.tables ?? {}).filter(
 		(name) => name !== MIGRATIONS_TABLE,
 	);
@@ -77,7 +79,8 @@ export async function introspect(
 	const tables: Record<string, CurrentTable> = {};
 
 	for (const name of tableNames) {
-		const [info] = await surreal.query<[TableInfo]>(`INFO FOR TABLE ${name};`);
+		const [tableAnswer] = await surreal.query(`INFO FOR TABLE ${name};`);
+		const info: TableInfo = definitions(tableAnswer, `INFO FOR TABLE ${name}`);
 
 		tables[name] = {
 			name,
@@ -95,4 +98,36 @@ export async function introspect(
 	}
 
 	return { tables, entities };
+}
+
+/**
+ * Read an `INFO FOR` answer: an object whose every value that is an object
+ * maps names to the statements that define them. Anything else in it, such as
+ * a count, is left out.
+ */
+function definitions(
+	answer: unknown,
+	statement: string,
+): Record<string, Record<string, string>> {
+	if (answer === undefined || answer === null) return {};
+	if (typeof answer !== "object" || Array.isArray(answer)) {
+		throw new OrmError(`${statement} did not answer an object`);
+	}
+	const read: Record<string, Record<string, string>> = {};
+	for (const [key, value] of Object.entries(answer)) {
+		if (typeof value !== "object" || value === null || Array.isArray(value)) {
+			continue;
+		}
+		const entries: Record<string, string> = {};
+		for (const [name, definition] of Object.entries(value)) {
+			if (typeof definition !== "string") {
+				throw new OrmError(
+					`${statement} answered a definition of ${key}.${name} that is not a statement`,
+				);
+			}
+			entries[name] = definition;
+		}
+		read[key] = entries;
+	}
+	return read;
 }

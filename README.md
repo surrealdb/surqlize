@@ -36,6 +36,24 @@
 
 A type-safe TypeScript ORM for SurrealDB that provides full type inference, a fluent query builder, comprehensive CRUD operations, and first-class support for graph relationships, and database functions.
 
+## surqlize 1.0 alpha
+
+This branch is an alpha of surqlize 1.0. It is a proposal on a fork, not a SurrealDB release. It runs on the `surrealdb` 3.0 client, version `3.0.0-alpha.2`, which is not on npm yet. Bun and pnpm can install that client from the fork's package ref, and surqlize itself from this repository's tag:
+
+```bash
+bun add surqlize@github:benpsnyder/surqlize#v1.0.0-alpha.0 surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2 effect
+# or
+pnpm add surqlize@github:benpsnyder/surqlize#v1.0.0-alpha.0 surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2 effect
+```
+
+What changed for you, coming from surqlize on `surrealdb` 2.x:
+
+- **The client.** `orm()` takes the `SurrealClient` that `SurrealClient.connect()` from `surrealdb/promise` gives over WebSocket, or a session from its `newSession()` or a session's `fork()`, where it took a 2.x `Surreal` or `SurrealSession`.
+- **Results typed by a decoder.** surqlize's queries are typed as before, but a call you make on the client itself answers `unknown` unless you give it a `decoder`, and any `t.*` type is one.
+- **The error names.** The SDK's errors now carry a `Surreal` prefix, such as `SurrealUnsuccessfulApiError`, `SurrealTimeoutError` and `SurrealNotFoundError`, and `isRetryableConflict` is now `isTransactionConflict`.
+
+The query builder and the schema work as they did. Three things differ, each in its section: `orm()` takes no HTTP client, which has no sessions, [transactions](#transactions) or live queries; an unmanaged live query ends when its connection drops (see [Reconnecting](#reconnecting)); and [`.retry()`](#retrying-conflicts) has defaults of its own. The SDK's own `MIGRATING.md` maps every 2.x call of the client to its 3.0 form.
+
 ## Features
 
 - **Type-safe schema definitions** - Define your database schema using intuitive `t.*` builders
@@ -65,10 +83,10 @@ npm install surqlize
   features degrade or are unavailable on older servers; for example, filtering
   or projecting a live query relies on query parameters that require **server ≥
   3.0** (`FETCH` requires ≥ 2.2.0).
-- **`surrealdb` JavaScript SDK ≥ 2.1.0 (2.x)** — declared as a peer
-  dependency, so install it alongside surqlize. (The SDK and the server are
-  versioned independently: the 2.x SDK is what connects to a 3.x server.)
-- **TypeScript 5 or 6** for full type inference.
+- **`surrealdb` JavaScript SDK 3.0 (`^3.0.0-alpha.2`)** and **`effect`
+  `^4.1.7`**, its peer — both declared as peer dependencies, so install them
+  alongside surqlize. (The SDK and the server are versioned independently.)
+- **TypeScript 5, 6 or 7** for full type inference.
 
 ### One copy of `surrealdb`
 
@@ -83,14 +101,24 @@ To fix it, check `npm ls surrealdb` (or `bun pm ls --all`), dedupe so a single
 version is installed (an `overrides` / `resolutions` entry helps), and avoid
 `file:` dependencies, which copy the package along with its own
 `node_modules`. In a symlinked setup where TypeScript reports `Property
-'#private' in type 'Surreal' refers to a different member`, set
+'#private' in type 'Duration' refers to a different member` (or names another
+value class of `surrealdb`), set
 `preserveSymlinks: true`.
 
 ## Quick start
 
 ```typescript
-import { Surreal } from "surrealdb";
+import { Redacted } from "effect";
+import { Database, Namespace } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import { orm, table, t } from "surqlize";
+
+// Connect with the surrealdb 3.0 client
+const surreal = await SurrealClient.connect("ws://localhost:8000", {
+  namespace: Namespace("app"),
+  database: Database("main"),
+  auth: () => ({ username: "root", password: Redacted.make("root") }),
+});
 
 // Define a table schema
 const user = table("user", {
@@ -101,7 +129,7 @@ const user = table("user", {
 });
 
 // Create ORM instance
-const db = orm(new Surreal(), user);
+const db = orm(surreal, user);
 
 // Build type-safe queries
 const query = db
@@ -116,6 +144,8 @@ const query = db
 type Result = t.infer<typeof query>;
 // Result: Array<{ name: string; email: string }>
 ```
+
+`SurrealClient.connect()` resolves once the connection is open and signed in. The address is typed by its scheme, so a URL read from configuration goes through the SDK's `isWebSocketUrl()` first. Close the client with `surreal.close()`, or declare it with `await using`. The examples below call this client `surreal`, and an ORM over it `db`.
 
 ## Schema definition
 
@@ -178,7 +208,6 @@ Call `.default()` on any field type to give it a default. The field becomes opti
 
 ```typescript
 import { expr, orm, t, table } from "surqlize";
-import { Surreal } from "surrealdb";
 
 const user = table("user", {
   name: t.string(),
@@ -187,7 +216,7 @@ const user = table("user", {
   seenAt: t.date().default(expr("time::now()")),   // SurrealQL expression, evaluated by SurrealDB
 });
 
-const db = orm(new Surreal(), user);
+const db = orm(surreal, user);
 
 await db.create("user").content({ name: "Ada" }); // isVerified, createdAt and seenAt are optional
 // Result type: { id, name: string, isVerified: boolean, createdAt: Date, seenAt: Date }
@@ -247,7 +276,6 @@ content:
 
 ```typescript
 import { orm, t, table } from "surqlize";
-import { Surreal } from "surrealdb";
 class User {
   given_name!: string;
   family_name!: string;
@@ -263,7 +291,7 @@ const user = table(
   User,
 );
 
-const db = orm(new Surreal(), user);
+const db = orm(surreal, user);
 
 const ada = await db.select("user", "ada").only();
 ada instanceof User; // true
@@ -291,7 +319,6 @@ Define graph edges to model relationships between tables:
 
 ```typescript
 import { edge, orm, table, t } from "surqlize";
-import { Surreal } from "surrealdb";
 
 const user = table("user", {
   name: t.string(),
@@ -309,7 +336,7 @@ const authored = edge("user", "authored", "post", {
   role: t.union([t.literal("author"), t.literal("co-author")]),
 });
 
-const db = orm(new Surreal(), user, post, authored);
+const db = orm(surreal, user, post, authored);
 ```
 
 **Automatic fields**: Edges automatically include:
@@ -325,10 +352,10 @@ produce an identical, fully typed ORM:
 
 ```typescript illustrative
 // As individual arguments
-const db = orm(new Surreal(), user, post, authored);
+const db = orm(surreal, user, post, authored);
 
 // Or grouped in an object
-const db = orm(new Surreal(), { user, post, authored });
+const db = orm(surreal, { user, post, authored });
 ```
 
 The object form pairs nicely with a dedicated schema module, letting you define
@@ -355,11 +382,10 @@ export const authored = edge("user", "authored", "post", {
 
 ```typescript illustrative
 // src/db.ts
-import { Surreal } from "surrealdb";
 import { orm } from "surqlize";
 import * as schema from "../database/schema";
 
-const db = orm(new Surreal(), schema);
+const db = orm(surreal, schema);
 ```
 
 > Tables are always addressed by their `tb` name in queries (e.g. `db.select("user")`),
@@ -1037,7 +1063,7 @@ const res = await db.api(echo).post("/echo", { text: "hi" });
 res.body?.text; // string | undefined
 ```
 
-An API call whose status is outside 2xx rejects with the SDK's `UnsuccessfulApiError` (from `surrealdb`), whose `response` holds the status, the headers and the raw body. A failure body is never parsed against the declared `response` type, which describes the success.
+An API call whose status is outside 2xx rejects with the SDK's `SurrealUnsuccessfulApiError` (from `surrealdb`), which holds the path, the method, the status, the headers and the raw body. A failure body is never parsed against the declared `response` type, which describes the success.
 
 A function is also callable inside a query: `db.select("user").return((u) => ({ hi: greet(u, u.name) }))`.
 
@@ -1045,10 +1071,16 @@ On a [validated](#runtime-validation) ORM (`db.validated()`), `db.run()` checks 
 
 ### Using a schema with the `surrealdb` SDK
 
-Every `t.*` type implements [Standard Schema](https://standardschema.dev), so a definition can validate in any library that accepts one, including the `surrealdb` SDK's `.args()`, `.returns()`, `.request()` and `.response()` call methods (in the first `surrealdb` release that includes them):
+Every `t.*` type implements [Standard Schema](https://standardschema.dev), so a definition can validate in any library that accepts one. The `surrealdb` 3.0 client takes one as the `decoder` of a call, which types its answer; without a decoder the answer is `unknown`:
 
-```ts illustrative
-const sum = await surreal.run("fn::add", [1, 2]).returns(t.number());
+```ts
+import { Table } from "surrealdb";
+import { t } from "surqlize";
+
+const sum = await surreal.run("fn::add", [1, 2], { decoder: t.number() }); // number
+const people = await surreal.select(new Table("person"), {
+  decoder: t.array(t.object({ name: t.string() })),
+}); // { name: string }[]
 ```
 
 ## Batch
@@ -1065,7 +1097,7 @@ const [user, updated, allUsers] = await db.batch(
 // Results are fully typed as a tuple
 ```
 
-A batch is sent as one request using the SDK's stateless `transaction()`, so it works over HTTP as well as WebSockets. If it fails, the promise rejects with the error that made it fail, and none of its statements take effect.
+A batch is sent as one request through the SDK's `transaction()`, which wraps its statements in `BEGIN` and `COMMIT`, so it holds no transaction open on the server between requests. If it fails, the promise rejects with the error that made it fail, and none of its statements take effect.
 
 Because it is a single request, a batch is safe to replay. Use `.retry()` to re-send it when it fails because of a conflict with a concurrent transaction (see [Retrying conflicts](#retrying-conflicts)). A batch also takes `.signal()` and `.requestTimeout()`, as described in [Cancellation, timeouts and retries](#cancellation-timeouts-and-retries):
 
@@ -1095,7 +1127,7 @@ const [created, updated] = await b;
 
 ## Transactions
 
-Open a server-side transaction, execute queries one-by-one with intermediate results, and decide whether to commit or cancel based on the outcomes.
+Open a server-side transaction, execute queries one-by-one with intermediate results, and decide whether to commit or cancel based on the outcomes. Both forms below run on the SDK's `withTransaction()`, which commits when the transaction's body ends without an error.
 
 ### Callback form (auto-commit/cancel)
 
@@ -1188,7 +1220,7 @@ sub.subscribe((msg) => {
 });
 ```
 
-`sub.isAlive` turns `false` when a subscription is killed, by `kill()`, by the server, or because the request scope it was made through was aborted.
+`sub.isAlive` turns `false` when a subscription is killed, by `kill()`, by the server, or because the signal it was made with (see [`db.withSignal()`](#tying-a-request-to-its-signal)) aborted, and when an unmanaged subscription's connection drops (see [Reconnecting](#reconnecting)).
 
 A subscription is also async-iterable:
 
@@ -1249,7 +1281,7 @@ stop();
 
 A subscription to a table — with any of `.where()`, `.fetch()` and `.diff()` — is **managed** by the SDK. If the connection drops and comes back, the SDK registers the live query again, so notifications keep flowing. The subscription's `id` changes when that happens, and anything that changed while the connection was down is not replayed.
 
-A subscription with a `.return()` projection cannot be expressed that way and is **unmanaged**: it goes silent after a reconnect, and `isAlive` stays `true`. Check `sub.isManaged` if that matters to you, or subscribe to the whole record and project on the client.
+A subscription with a `.return()` projection cannot be expressed that way and is **unmanaged**: it ends when the connection drops. Its iteration finishes without a `KILLED` message, and `isAlive` turns `false`. Check `sub.isManaged` if that matters to you, or subscribe to the whole record and project on the client.
 
 ```typescript
 const sub = await db.live("user").where((user) => user.age.gte(18));
@@ -1431,7 +1463,7 @@ A snapshot is one of:
 - **No lost changes.** The store registers the live query before it reads, and applies the notifications that arrived in the meantime on top of the result.
 - **Stores for a short scope.** A store listens to the connection and retries the writes it could not send until it is disposed. A store made for one request, or one test, should end with `store.dispose()`, which also stops every running query, subscribed or not. A write that is on its way ends as the database answers, but nothing is sent or retried after it, and the writes that are still waiting stay in their storage.
 - **Signing in first.** If the connection has to be authenticated before the store touches the database, pass `gate`, a function that returns a promise: `createStore(db, { gate: () => signIn() })`. The store calls it the first time something needs the connection (the first subscriber of a query, a write, or `refetch()`), never when the store is made, and not again once it has resolved. Until then it registers no live query, reads nothing and sends no write. A write made meanwhile is queued and shown at once, and a write kept in `storage` from an earlier session is sent after the gate resolves, not anonymously before it. A write kept in `storage` does not call the gate by itself: it waits for the first subscriber, write or `refetch()`. If the gate rejects, queries report the error and writes stay queued; the next write, `refetch()`, or subscriber of a query that is not running calls it again. A query that failed to start is started over by `refetch()` or by a new subscriber, which registers its live query and shows local writes again.
-- **Reconnects.** A live subscription does not replay the changes made while the connection was down. When it returns, the store reads the query again. Pass `{ connection }` to `createStore()` if your ORM is not built on a `Surreal` instance.
+- **Reconnects.** A live subscription does not replay the changes made while the connection was down. When it returns, the store reads the query again. Pass `{ connection }` to `createStore()` if your ORM is built on a session rather than on a `SurrealClient`, whose `statusChanges()` the store follows.
 - **Filtered queries.** SurrealDB sends no notification when an update makes a record stop matching a live query's `WHERE`, so a filtered result cannot be kept current from notifications alone. A query built with a callback (filter, order, limit, projection, `FETCH`) therefore subscribes to the whole table and runs again, after `debounceMs` (20 by default), whenever the table changes. A query without a callback applies each notification as it arrives, and takes an optional `sort` function.
 
 ### Optimistic and offline writes
@@ -1975,14 +2007,14 @@ type Result = t.infer<typeof query>;
 ## Geospatial points
 
 ```typescript
-import { GeometryPoint, Surreal } from "surrealdb";
+import { GeometryPoint } from "surrealdb";
 import { geo, orm, table, t, type_ } from "surqlize";
 
 const place = table("place", {
   location: t.point(),
   coordinates: t.array([t.number(), t.number()]),
 });
-const db = orm(new Surreal(), place);
+const db = orm(surreal, place);
 
 const center = new GeometryPoint([12.5, 41.9]);
 const nearby = db.select("place").where((place) =>
@@ -2108,7 +2140,7 @@ Every query, and every [batch](#batch), can be configured with how long and how 
 // Stop waiting when the signal aborts: the promise rejects with its reason
 await db.select("report").signal(AbortSignal.timeout(2_000));
 
-// Give up with a TimeoutError after 5s (0 waits without limit)
+// Give up with a SurrealTimeoutError after 5s (0 waits without limit)
 await db.select("report").requestTimeout(5_000);
 
 // Re-send the query if it fails because of a transaction conflict
@@ -2121,7 +2153,7 @@ Like the other builder methods, they return a new query and leave the original u
 
 #### Retrying conflicts
 
-When two transactions write to the same data, one of them fails with a conflict. `.retry()` re-sends the whole query, with exponential backoff, until it succeeds or the attempts run out. It defaults to the connection's retry settings; pass options to override them, or `false` to turn it off.
+When two transactions write to the same data, one of them fails with a conflict. `.retry()` re-sends the whole query, with exponential backoff, until it succeeds or the attempts run out. By default it re-sends up to 5 times, waiting 100 ms at first and doubling the wait up to 2 s; pass options to override them, or `false` to turn it off. The 3.0 SDK never sends a call twice itself, so these settings are surqlize's own.
 
 ```typescript
 await db.batch(
@@ -2132,7 +2164,7 @@ await db.batch(
 
 Only re-send what is safe to replay: a single statement, or a [batch](#batch), which is applied atomically. Do not use it inside an interactive transaction, where a conflict has already failed the transaction.
 
-SurrealDB 3.1.0 and later report a conflict as a structured error, which is what `.retry()` recognises. For earlier servers, give it a predicate:
+SurrealDB 3.1.0 and later report a conflict as a structured error, which is what `.retry()` recognises, through the SDK's `isTransactionConflict()`. For earlier servers, give it a predicate:
 
 ```typescript illustrative
 .retry({
@@ -2274,7 +2306,6 @@ row's `id`) or from any record-link field (`post.author.out(...)`).
 
 ```typescript
 import { edge, orm, t, table } from "surqlize";
-import { Surreal } from "surrealdb";
 const user = table("user", { name: t.string() });
 const post = table("post", { title: t.string() });
 const tag = table("tag", { label: t.string() });
@@ -2284,7 +2315,7 @@ const authored = edge("user", "authored", "post", {
 });
 const tagged = edge("post", "tagged", "tag", {});
 
-const db = orm(new Surreal(), user, post, tag, authored, tagged);
+const db = orm(surreal, user, post, tag, authored, tagged);
 ```
 
 ### Materialising records with `.select()`
@@ -2408,10 +2439,9 @@ iteration is typed against one record type. They work on a select row
 
 ```typescript
 import { edge, orm, t, table } from "surqlize";
-import { Surreal } from "surrealdb";
 const person = table("person", { name: t.string() });
 const knows = edge("person", "knows", "person", { since: t.number() });
-const db = orm(new Surreal(), person, knows);
+const db = orm(surreal, person, knows);
 
 ```
 
@@ -2514,8 +2544,17 @@ db.lookup.from; // { post: ["authored"], tag: ["tagged"], user: [], ... }
 Here's a complete example showcasing multiple features:
 
 ```typescript
+import { Redacted } from "effect";
+import { Database, Namespace } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import { edge, orm, t, table } from "surqlize";
-import { Surreal } from "surrealdb";
+
+const surreal = await SurrealClient.connect("ws://localhost:8000", {
+  namespace: Namespace("app"),
+  database: Database("main"),
+  auth: () => ({ username: "root", password: Redacted.make("root") }),
+});
+
 const user = table("user", {
   name: t.object({
     first: t.string(),
@@ -2538,7 +2577,7 @@ const authored = edge("user", "authored", "post", {
   created: t.date(),
 });
 
-const db = orm(new Surreal(), user, post, authored);
+const db = orm(surreal, user, post, authored);
 
 // Complex query with nested data and string operations
 const query = db
@@ -2572,28 +2611,35 @@ const posts = await db
 
 ## Multi-session support
 
-Surqlize accepts any `SurrealSession` (or `Surreal`, which extends it) — or the request scope that `withSignal()` returns — enabling multiple ORM instances scoped to different sessions over a single connection. Each session maintains its own namespace, database, authentication state, and variables.
+Surqlize accepts a `SurrealClient` from `surrealdb/promise`, or any session that the client's `newSession()` or a session's `fork()` gives, so several ORM instances can work in different sessions over a single connection. Each session keeps its own namespace, database, authentication and variables.
 
 ### Multiple databases over one connection
 
 ```typescript
-import { Surreal } from "surrealdb";
+import { Redacted } from "effect";
+import { Database, Namespace } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import { orm, table, t } from "surqlize";
 
 const user = table("user", { name: t.string(), age: t.number() });
 
-const surreal = new Surreal();
-await surreal.connect("ws://localhost:8000");
-await surreal.signin({ username: "root", password: "root" });
+const root = () => ({ username: "root", password: Redacted.make("root") });
+const surreal = await SurrealClient.connect("ws://localhost:8000", {
+  auth: root,
+});
 
 // Create separate sessions for different tenants
-const tenantA = await surreal.newSession();
-await tenantA.signin({ username: "root", password: "root" });
-await tenantA.use({ namespace: "app", database: "tenant_a" });
+const tenantA = await surreal.newSession({
+  namespace: Namespace("app"),
+  database: Database("tenant_a"),
+  auth: root,
+});
 
-const tenantB = await surreal.newSession();
-await tenantB.signin({ username: "root", password: "root" });
-await tenantB.use({ namespace: "app", database: "tenant_b" });
+const tenantB = await surreal.newSession({ auth: root });
+await tenantB.use({
+  namespace: Namespace("app"),
+  database: Database("tenant_b"),
+});
 
 // Same schema, same connection, different databases
 const dbA = orm(tenantA, user);
@@ -2603,52 +2649,57 @@ await dbA.create("user").set({ name: "Alice", age: 30 });
 await dbB.create("user").set({ name: "Bob", age: 25 });
 ```
 
+A session is signed in either by its `auth` option, as `tenantA` is, or later by `session.signin()`. Its namespace and database come from its options or from `session.use()`, as for `tenantB`.
+
 ### Forking sessions
 
-Use `forkSession()` to clone an existing session (inheriting its namespace, database, auth, and variables) and then diverge:
+Use `fork()` to clone an existing session, with its namespace, database, authentication and variables, and then diverge:
 
 ```typescript illustrative
-const surreal = new Surreal();
-await surreal.connect("ws://localhost:8000");
-await surreal.signin({ username: "root", password: "root" });
-await surreal.use({ namespace: "app", database: "main" });
+import { AccessToken } from "surrealdb";
 
-// Fork inherits namespace, database, auth, and variables
-const session = await surreal.forkSession();
-await session.authenticate(userToken);
+const session = await surreal.newSession({
+  namespace: Namespace("app"),
+  database: Database("main"),
+  auth: root,
+});
 
-const db = orm(session, user);
+// The fork starts with the namespace, database, auth and variables of `session`
+const forked = await session.fork();
+await forked.authenticate(AccessToken(Redacted.make(userToken)));
+
+const db = orm(forked, user);
 const users = await db.select("user");
 
 // Clean up when done
-await session.closeSession();
+await forked.close();
 ```
 
 ### Disposable sessions
 
-Since `SurrealSession` implements `Symbol.asyncDispose`, sessions work with `await using` for automatic cleanup:
+A session that `newSession()` or `fork()` gives implements `Symbol.asyncDispose`, so it works with `await using` for automatic cleanup. So does the client:
 
 ```typescript illustrative
 {
-  await using session = await surreal.forkSession();
-  await session.authenticate(userToken);
+  await using forked = await session.fork();
+  await forked.authenticate(AccessToken(Redacted.make(userToken)));
 
-  const db = orm(session, user);
+  const db = orm(forked, user);
   const users = await db.select("user");
-  // session automatically disposed when scope exits
+  // the session is closed when the scope exits
 }
 ```
 
 ### Connections and pooling
 
-Surqlize does not open, own or pool connections: you hand it a `Surreal` (or a session), and the SurrealDB SDK owns the connection, including reconnecting. A pool is not needed for concurrency, because the SDK multiplexes concurrent queries over a single connection, so queries from many `orm()` calls or request handlers can be in flight at once. Use these instead:
+Surqlize does not open, own or pool connections: you hand it a `SurrealClient` (or a session), and the SurrealDB SDK owns the connection, including reconnecting. A pool is not needed for concurrency, because the SDK multiplexes concurrent queries over a single connection, so queries from many `orm()` calls or request handlers can be in flight at once. Use these instead:
 
-- **One `Surreal` connection per process**, created at start-up and shared by every ORM instance.
-- **A session per tenant or per request** (`newSession()` / `forkSession()`, above) when you need isolated namespace, database, authentication or variables. Sessions share the connection, so they are cheap to create and close.
+- **One `SurrealClient` per process**, created at start-up and shared by every ORM instance.
+- **A session per tenant or per request** (`newSession()` / `fork()`, above) when you need isolated namespace, database, authentication or variables. Sessions share the connection, so they are cheap to create and close.
 - **`db.withSignal(signal)`** for per-request cancellation (see [Cancellation, timeouts and retries](#cancellation-timeouts-and-retries)).
 - **`db.batch()` or a transaction** when several statements must run together.
 
-Reach for several `Surreal` connections only when you want to spread load across servers or isolate failure domains, and manage them in your own code.
+Reach for several clients only when you want to spread load across servers or isolate failure domains, and manage them in your own code.
 
 ## Comparison with other ORMs
 
@@ -2696,8 +2747,16 @@ The benchmarks in `benchmarks/` need no database. Run them with `bun run bench` 
 
 ## Development
 
+The `surrealdb` 3.0 SDK that this branch builds on is not published to npm.
+`package.json` names it by a package ref of
+[`benpsnyder/surrealdb.js`](https://github.com/benpsnyder/surrealdb.js), a tag
+whose commit holds only the built `surrealdb` package, so `bun install` (or pnpm)
+fetches it from git with no build step. `bun install` also runs `prepare`, which
+builds `dist/`; a project that installs surqlize from git gets it built the same
+way. To move the pin, change that one dependency to the next ref.
+
 ```bash
-# Install dependencies
+# Install dependencies; prepare builds dist/
 bun install
 
 # Build the project

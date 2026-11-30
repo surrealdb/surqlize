@@ -1,4 +1,5 @@
-import { BoundQuery, type RetryValue } from "surrealdb";
+import { BoundQuery } from "surrealdb";
+import type { StandardSchemaV1 } from "../standard-schema";
 import type { AbstractType, ArrayType } from "../types";
 import {
 	__ctx,
@@ -12,8 +13,10 @@ import {
 import { type Actionable, actionable } from "../utils/actionable";
 import {
 	addSignal,
-	applyRequestOptions,
+	mergeRequest,
 	type RequestOptions,
+	type RetryValue,
+	sendWith,
 	withSdkDiagnosis,
 } from "./request";
 import { parseWritten } from "./write-result";
@@ -162,8 +165,9 @@ export abstract class Query<
 
 	/**
 	 * Re-send the query, with exponential backoff, when it fails because of a
-	 * transaction conflict with a concurrent write. Defaults to the connection's
-	 * retry behaviour; pass options to override it, or `false` to turn it off.
+	 * transaction conflict with a concurrent write. Without it a query is sent
+	 * once, as the SDK never sends a call twice; pass options to tune the
+	 * retries, or `false` to turn them off.
 	 *
 	 * The whole query is re-sent, which is safe for a single statement. Do not use
 	 * it inside an interactive transaction, where a conflict has already failed
@@ -268,21 +272,21 @@ export abstract class Query<
 		this.assertInput();
 		const ctx = displayContext();
 		const query = this[__display](ctx);
-		const { surreal } = this[__ctx].orm;
+		const { surreal, request } = this[__ctx].orm;
 		const [result] = await withSdkDiagnosis(surreal, () =>
-			applyRequestOptions(
-				surreal.query<[this["type"]]>(query, ctx.variables),
-				this._request,
+			sendWith(mergeRequest(request, this._request), (call) =>
+				surreal.query(query, { bindings: ctx.variables, ...call }),
 			),
 		);
 		return this.parseResult(result);
 	}
 
 	/**
-	 * Compile this query into a fully-typed SurrealDB {@link BoundQuery} — the
-	 * query string plus its bindings — that can be handed straight to the SDK's
-	 * `surreal.query(...)`, including inside a manual transaction
-	 * (`await db.begin()`):
+	 * Compile this query into a SurrealDB {@link BoundQuery} — the query string
+	 * plus its bindings — that can be handed straight to the SDK's
+	 * `surreal.query(...)`, including inside `withTransaction`. Its `decoder`
+	 * runs this query's {@link parseResult} on the answer, so passing it types
+	 * the result from the ORM's inferred schema:
 	 *
 	 * ```ts
 	 * const prepared = orm
@@ -290,24 +294,78 @@ export abstract class Query<
 	 *   .return((user) => ({ fullName: user.name, email: user.email }))
 	 *   .prepare();
 	 *
-	 * const [users] = await db.query(prepared); // users is fully typed
+	 * const [users] = await db.query(prepared, { decoder: prepared.decoder });
 	 * ```
 	 *
-	 * The result type is preserved (`BoundQuery<[this["type"]]>`), so the SDK
-	 * types the response from the ORM's inferred schema. Unlike {@link execute},
-	 * the SDK's raw result is **not** run through this query's {@link parseResult}
-	 * — the caller owns decoding.
+	 * Without the decoder the SDK answers `unknown` for each statement, and the
+	 * caller owns decoding.
 	 *
 	 * Options set with `.signal()`, `.requestTimeout()` and `.retry()` are not
 	 * carried over: they configure how this query is sent, and a prepared query
-	 * is sent by the caller. Configure the SDK query instead, for example
-	 * `surreal.query(prepared).retry()`.
+	 * is sent by the caller. Pass the SDK's `{ signal, requestTimeout }` instead.
 	 */
-	prepare(): BoundQuery<[this["type"]]> {
+	prepare(): PreparedQuery<this["type"]> {
 		this.assertInput();
 		const ctx = displayContext();
 		const query = this[__display](ctx);
-		return new BoundQuery<[this["type"]]>(query, ctx.variables);
+		return new PreparedQuery<this["type"]>(query, ctx.variables, (value) =>
+			this.parseResult(value),
+		);
+	}
+}
+
+/**
+ * A compiled query: a {@link BoundQuery} with a {@link decoder} that parses
+ * the SDK's answer, one entry per statement, into `[T]`.
+ */
+/**
+ * The SDK's `BoundQuery` constructor, by its form for a text that is not a
+ * literal: a class cannot extend a constructor whose signature is generic.
+ */
+const BoundQueryBase: new (
+	query: string,
+	bindings?: Record<string, unknown>,
+) => BoundQuery = BoundQuery;
+
+export class PreparedQuery<T> extends BoundQueryBase {
+	/** A Standard Schema for the answer of `surreal.query(this)`. */
+	readonly decoder: StandardSchemaV1<unknown, readonly [T]>;
+
+	constructor(
+		query: string,
+		bindings: Record<string, unknown>,
+		parse: (value: unknown) => T,
+	) {
+		super(query, bindings);
+		this.decoder = {
+			"~standard": {
+				version: 1,
+				vendor: "surqlize",
+				validate(value) {
+					if (!Array.isArray(value) || value.length !== 1) {
+						return {
+							issues: [
+								{
+									message: `Expected one statement's answer, got ${Array.isArray(value) ? value.length : typeof value}`,
+								},
+							],
+						};
+					}
+					try {
+						return { value: [parse(value[0])] as const };
+					} catch (error) {
+						return {
+							issues: [
+								{
+									message:
+										error instanceof Error ? error.message : String(error),
+								},
+							],
+						};
+					}
+				},
+			},
+		};
 	}
 }
 

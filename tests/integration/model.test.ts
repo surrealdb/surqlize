@@ -1,6 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { orm, t, table } from "../../src";
+import {
+	connectSurreal,
+	type TestSurreal,
+	useFreshDatabase,
+} from "../helpers/db";
 
 class Person {
 	given_name!: string;
@@ -27,25 +31,26 @@ const person = table(
 );
 const pet = table("pet", { name: t.string(), owner: t.record("person") }, Pet);
 
+const ormOf = (surreal: TestSurreal) => orm(surreal, person, pet);
+
 describe("table linked to a class (integration)", () => {
-	const surreal = new Surreal();
-	const suffix = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
-	const namespace = `test_model_${suffix}`;
-	const database = `db_model_${suffix}`;
-	const db = orm(surreal, person, pet);
+	// A 3.0 client exists only once it is connected, so the ORM is made then
+	let surreal: TestSurreal;
+	let namespace: string;
+	let db: ReturnType<typeof ormOf>;
 
 	beforeAll(async () => {
-		await surreal.connect(process.env.SURREAL_URL || "ws://localhost:8000");
-		await surreal.signin({ username: "root", password: "root" });
-		await surreal.query(`DEFINE NAMESPACE IF NOT EXISTS ${namespace}`);
-		await surreal.use({ namespace });
-		await surreal.query(`DEFINE DATABASE IF NOT EXISTS ${database}`);
-		await surreal.use({ namespace, database });
+		surreal = await connectSurreal();
+		({ namespace } = await useFreshDatabase(surreal, "test_model"));
+		db = ormOf(surreal);
 	});
 
 	afterAll(async () => {
-		await surreal.query(`REMOVE NAMESPACE ${namespace}`);
-		await surreal.close();
+		try {
+			await surreal.query(`REMOVE NAMESPACE ${namespace}`);
+		} finally {
+			await surreal.close();
+		}
 	});
 
 	test("create accepts an instance and returns an instance", async () => {

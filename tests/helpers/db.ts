@@ -1,7 +1,51 @@
-import { Surreal } from "surrealdb";
+import { Redacted } from "effect";
+import {
+	Database,
+	isWebSocketUrl,
+	Namespace,
+	type WebSocketUrl,
+} from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import { edge, orm, t, table } from "../../src";
 
 export type TestDb = Awaited<ReturnType<typeof setupTestDb>>;
+
+/** A client connected to the test server, as `SurrealClient.connect` gives it. */
+export type TestSurreal = Awaited<ReturnType<typeof connectSurreal>>;
+
+/** The test server's address, `SURREAL_URL` or `ws://localhost:8000`. */
+export function surrealUrl(): WebSocketUrl {
+	const url = process.env.SURREAL_URL || "ws://localhost:8000";
+	if (!isWebSocketUrl(url)) {
+		throw new Error(`SURREAL_URL must be a ws:// or wss:// address: ${url}`);
+	}
+	return url;
+}
+
+/** The root user the integration tests sign in as. */
+export const rootCredentials = () => ({
+	username: "root",
+	password: Redacted.make("root"),
+});
+
+/**
+ * Connect to the test server (or to `url`, such as a proxy's) as the root
+ * user, and select `namespace` and `database` when they are given. The client
+ * signs in again by itself after a reconnect.
+ */
+export function connectSurreal(
+	options: { url?: WebSocketUrl; namespace?: string; database?: string } = {},
+) {
+	return SurrealClient.connect(options.url ?? surrealUrl(), {
+		auth: rootCredentials,
+		...(options.namespace !== undefined && {
+			namespace: Namespace(options.namespace),
+		}),
+		...(options.database !== undefined && {
+			database: Database(options.database),
+		}),
+	});
+}
 
 /**
  * The version of the SurrealDB server the integration tests run against, as
@@ -9,10 +53,9 @@ export type TestDb = Awaited<ReturnType<typeof setupTestDb>>;
  * (for example, structured transaction-conflict errors from 3.1.0) say so.
  */
 export async function serverVersion(): Promise<[number, number, number]> {
-	const surreal = new Surreal();
+	const surreal = await connectSurreal();
 	try {
-		await surreal.connect(process.env.SURREAL_URL || "ws://localhost:8000");
-		const { version } = await surreal.version();
+		const version = await surreal.version();
 		const [, major, minor, patch] = /(\d+)\.(\d+)\.(\d+)/.exec(version) ?? [];
 		return [Number(major), Number(minor), Number(patch)];
 	} finally {
@@ -29,34 +72,34 @@ export function atLeast(
 	return version[0] > major || (version[0] === major && version[1] >= minor);
 }
 
-export async function setupTestDb() {
-	const surreal = new Surreal();
-	const url = process.env.SURREAL_URL || "ws://localhost:8000";
-
-	// Generate a unique namespace and database for this test run
+/**
+ * Define a fresh namespace and database on `surreal` and select them. Returns
+ * their names.
+ */
+export async function useFreshDatabase(
+	surreal: TestSurreal,
+	prefix = "test",
+): Promise<{ namespace: string; database: string }> {
 	// Using both unique namespace and database ensures complete isolation
 	const timestamp = Date.now();
 	const random = Math.random().toString(36).substring(7);
-	const namespace = `test_${timestamp}_${random}`;
+	const namespace = `${prefix}_${timestamp}_${random}`;
 	const database = `db_${timestamp}_${random}`;
 
-	await surreal.connect(url);
-
-	// Sign in as root user (required in v2)
-	await surreal.signin({
-		username: "root",
-		password: "root",
-	});
-
-	// In v2, we need to explicitly define the namespace first
+	// The namespace must exist before the session can select it
 	await surreal.query(`DEFINE NAMESPACE IF NOT EXISTS ${namespace}`);
-
-	// Use the namespace, then define the database
-	await surreal.use({ namespace });
+	await surreal.use({ namespace: Namespace(namespace) });
 	await surreal.query(`DEFINE DATABASE IF NOT EXISTS ${database}`);
+	await surreal.use({
+		namespace: Namespace(namespace),
+		database: Database(database),
+	});
+	return { namespace, database };
+}
 
-	// Now use both namespace and database
-	await surreal.use({ namespace, database });
+export async function setupTestDb() {
+	const surreal = await connectSurreal();
+	const { namespace } = await useFreshDatabase(surreal);
 
 	// Pass the connected surreal instance to the ORM
 	const db = orm(surreal, ...createTestSchema());
@@ -65,9 +108,10 @@ export async function setupTestDb() {
 		try {
 			// Delete the namespace to clean up all data
 			await surreal.query(`REMOVE NAMESPACE ${namespace}`);
-			await surreal.close();
 		} catch (error) {
 			console.error("Cleanup error:", error);
+		} finally {
+			await surreal.close();
 		}
 	};
 
@@ -102,7 +146,7 @@ function createTestSchema() {
 	return [user, post, authored] as const;
 }
 
-export async function seedTestData(surreal: Surreal) {
+export async function seedTestData(surreal: TestSurreal) {
 	// Create some test users
 	await surreal.query(`
 		CREATE user:alice SET

@@ -1,7 +1,16 @@
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { Surreal } from "surrealdb";
+import { Redacted, Schedule } from "effect";
+import {
+	type Capability,
+	Database,
+	isHttpUrl,
+	isWebSocketUrl,
+	Namespace,
+	SurrealAuthenticationError,
+} from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import { applied, migrate, plan, rollback } from "../migrator";
 import { assertRollbackable } from "../migrator/migrate";
 import { availableEnvironments, type CliConfig, loadConfig } from "./config";
@@ -160,25 +169,69 @@ async function dispatch(
 /** How long to wait for a connection before giving up. */
 const CONNECT_TIMEOUT_MS = 10_000;
 
-/** Reject with `message` if `work` has not settled within `ms`. */
-async function withTimeout<T>(
-	work: Promise<T>,
-	ms: number,
-	message: string,
-): Promise<T> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * What an error says. A failed dial carries no message of its own, only the
+ * socket's event as its cause, so that is read next, then the error's tag.
+ */
+function reasonOf(error: unknown): string {
+	if (error instanceof Error && error.message) return error.message;
+	if (typeof error !== "object" || error === null) return String(error);
 
-	try {
-		return await Promise.race([
-			work,
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new Error(message)), ms);
-			}),
-		]);
-	} finally {
-		if (timer) clearTimeout(timer);
-	}
+	const cause = "cause" in error ? error.cause : undefined;
+	if (
+		typeof cause === "object" &&
+		cause !== null &&
+		"message" in cause &&
+		typeof cause.message === "string" &&
+		cause.message
+	)
+		return cause.message;
+
+	return "_tag" in error ? String(error._tag) : String(error);
 }
+
+/**
+ * Open a client at the configured address, signed in, making one attempt
+ * within the deadline.
+ *
+ * The address is typed by its scheme, so a URL from configuration is checked
+ * here. A WebSocket client would retry a refused connection on its own
+ * schedule, which is right for a long-running app and wrong for a command: a
+ * mistyped URL would hang with nothing on screen. `Schedule.recurs(0)` makes
+ * one attempt. HTTP has no connection to retry.
+ *
+ * The credentials go to `connect` rather than to a `signin` after it, so the
+ * session is authenticated as it is made and a refused sign-in rejects here.
+ */
+function open(config: CliConfig): Promise<Client> {
+	const options = {
+		timeout: CONNECT_TIMEOUT_MS,
+		auth: () => ({
+			username: config.username,
+			password: Redacted.make(config.password),
+		}),
+	};
+	const { url } = config;
+
+	if (isWebSocketUrl(url))
+		return SurrealClient.connect(url, {
+			...options,
+			reconnect: Schedule.recurs(0),
+		});
+	// An HTTP client has neither sessions, live queries nor interactive
+	// transactions. The migrator sends only `query`, which it has, so the CLI
+	// keeps taking an HTTP address.
+	if (isHttpUrl(url)) return SurrealClient.connect(url, options);
+
+	return Promise.reject(
+		new Error("the address must start with ws://, wss://, http:// or https://"),
+	);
+}
+
+/** A client the CLI opened: the type a WebSocket or an HTTP address gives. */
+type Client =
+	| SurrealClient<Capability.All>
+	| SurrealClient<Capability.Endpoints | Capability.Transfer>;
 
 /** The name of each definition, for reporting what a schema declares. */
 function names(definitions: Definition[]): string[] {
@@ -187,36 +240,39 @@ function names(definitions: Definition[]): string[] {
 	);
 }
 
-/** Connect a session, pointed at the configured namespace and database. */
-async function connect(config: CliConfig): Promise<Surreal> {
-	const surreal = new Surreal();
+/**
+ * Connect a client, signed in and pointed at the configured namespace and
+ * database.
+ *
+ * The selection is made with `use` once connected, not in `connect`'s
+ * options: over WebSocket the server defines the namespace and database a
+ * `use` names, as 2.x's `use` did, while a selection given to `connect` must
+ * already exist. A connect that fails or runs out of time has already released
+ * what it opened, so there is nothing to close then.
+ */
+async function connect(config: CliConfig): Promise<Client> {
+	const surreal = await open(config).catch((error: unknown) => {
+		// A refused sign-in is the server's answer, not a failure to connect.
+		if (error instanceof SurrealAuthenticationError) throw error;
+		if (error instanceof DOMException && error.name === "TimeoutError")
+			throw new Error(
+				`Could not reach ${config.url} within ${CONNECT_TIMEOUT_MS / 1000}s.`,
+				{ cause: error },
+			);
+		// The address goes in the message: the driver reports a refused
+		// connection without saying where it was trying to reach.
+		throw new Error(`Could not connect to ${config.url}: ${reasonOf(error)}`, {
+			cause: error,
+		});
+	});
 
 	try {
-		// The driver retries a WebSocket connection indefinitely, which is right
-		// for a long-running app and wrong for a command: a mistyped URL would
-		// hang with nothing on screen. One attempt, with a deadline, then say so.
-		// The address goes in the message: newer drivers report a refused connection
-		// without saying where they were trying to reach.
-		await withTimeout(
-			surreal.connect(config.url, { reconnect: false }).catch((error) => {
-				const reason = error instanceof Error ? error.message : String(error);
-				throw new Error(`Could not connect to ${config.url}: ${reason}`, {
-					cause: error,
-				});
-			}),
-			CONNECT_TIMEOUT_MS,
-			`Could not reach ${config.url} within ${CONNECT_TIMEOUT_MS / 1000}s.`,
-		);
-		await surreal.signin({
-			username: config.username,
-			password: config.password,
-		});
 		await surreal.use({
-			namespace: config.namespace,
-			database: config.database,
+			namespace: Namespace(config.namespace),
+			database: Database(config.database),
 		});
 	} catch (error) {
-		// A half-open socket keeps the process alive, so a failure that is
+		// An open socket keeps the process alive, so a failure that is
 		// reported but not closed would hang instead of exiting.
 		await surreal.close().catch(() => {});
 		throw error;
@@ -228,7 +284,7 @@ async function connect(config: CliConfig): Promise<Surreal> {
 /** Load the schema and connect, running `body` with both. */
 async function withSchema<T>(
 	config: CliConfig,
-	body: (surreal: Surreal, definitions: Definition[]) => Promise<T>,
+	body: (surreal: Client, definitions: Definition[]) => Promise<T>,
 ): Promise<T> {
 	const definitions = await loadDefinitions(config.schema);
 	const surreal = await connect(config);

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Duration, GeometryPoint, Surreal } from "surrealdb";
+import { Duration, GeometryPoint } from "surrealdb";
 import {
 	__display,
 	__type,
@@ -10,6 +10,9 @@ import {
 	t,
 	table,
 } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 // Compile-time equality assertion helper.
 type Equal<A, B> =
@@ -27,13 +30,13 @@ const authored = edge("user", "authored", "post", { created: t.date() });
 
 describe("orm() schema input forms", () => {
 	test("rest-param form registers tables keyed by table name", () => {
-		const db = orm(new Surreal(), user, post, authored);
+		const db = orm(client, user, post, authored);
 
 		expect(Object.keys(db.tables).sort()).toEqual(["authored", "post", "user"]);
 	});
 
 	test("object form registers the same tables and lookup as rest form", () => {
-		const surreal = new Surreal();
+		const surreal = client;
 		const dbRest = orm(surreal, user, post, authored);
 		const dbObj = orm(surreal, { user, post, authored });
 
@@ -46,7 +49,7 @@ describe("orm() schema input forms", () => {
 
 	test("object form keys by table name, not by the object key", () => {
 		// Deliberately use keys that differ from the table names.
-		const db = orm(new Surreal(), { theUser: user, thePost: post });
+		const db = orm(client, { theUser: user, thePost: post });
 
 		expect(db.tables).toHaveProperty("user");
 		expect(db.tables).toHaveProperty("post");
@@ -57,14 +60,14 @@ describe("orm() schema input forms", () => {
 
 	test("works with a namespace-style object (import * as schema)", () => {
 		const schema = { user, post, authored };
-		const db = orm(new Surreal(), schema);
+		const db = orm(client, schema);
 
 		expect(Object.keys(db.tables).sort()).toEqual(["authored", "post", "user"]);
 		expect(db.lookup.to.user).toContain("authored");
 	});
 
 	test("empty schema object produces an empty orm", () => {
-		const db = orm(new Surreal(), {});
+		const db = orm(client, {});
 
 		expect(db.tables).toEqual({});
 		expect(db.lookup).toEqual({ to: {}, from: {} });
@@ -73,7 +76,7 @@ describe("orm() schema input forms", () => {
 
 describe("orm() object form keeps full type support", () => {
 	test("tables and lookup types match the rest-param form exactly", () => {
-		const surreal = new Surreal();
+		const surreal = client;
 		const dbRest = orm(surreal, user, post, authored);
 		const dbObj = orm(surreal, { user, post, authored });
 
@@ -85,7 +88,7 @@ describe("orm() object form keeps full type support", () => {
 	});
 
 	test("graph lookup stays precisely typed", () => {
-		const db = orm(new Surreal(), { user, post, authored });
+		const db = orm(client, { user, post, authored });
 
 		// Exact tuple types — a wider inference (e.g. `readonly string[]` or
 		// `readonly []`) would fail to type-check here.
@@ -99,7 +102,7 @@ describe("orm() object form keeps full type support", () => {
 	});
 
 	test("query building and result inference work through the object form", () => {
-		const db = orm(new Surreal(), { user, post, authored });
+		const db = orm(client, { user, post, authored });
 
 		const query = db
 			.select("user")
@@ -115,7 +118,7 @@ describe("orm() object form keeps full type support", () => {
 
 describe("orm() value inference", () => {
 	test("infers Duration values as duration types", () => {
-		const db = orm(new Surreal(), user);
+		const db = orm(client, user);
 		const duration = new Duration("1h");
 		const value = db.value(duration);
 
@@ -127,7 +130,7 @@ describe("orm() value inference", () => {
 	});
 
 	test("infers and binds GeometryPoint values as points", () => {
-		const db = orm(new Surreal(), user);
+		const db = orm(client, user);
 		const point = new GeometryPoint([10, 20]);
 		const value = db.value(point);
 		const ctx = displayContext();

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	ANY,
@@ -32,7 +33,7 @@ const authored = edge("user", "authored", "post", {
 });
 const tagged = edge("post", "tagged", "tag", {});
 
-const db = orm(new Surreal(), user, post, tag, authored, tagged);
+const db = orm({} as SurrealConnection, user, post, tag, authored, tagged);
 
 const render = (q: {
 	[__display]: (ctx: ReturnType<typeof displayContext>) => string;
@@ -174,7 +175,7 @@ describe("graph traversal — SurrealQL generation", () => {
 		const account = table("account", { handle: t.string() });
 		const follows = edge("account", "follows", "account", { since: t.date() });
 		const blocks = edge("account", "blocks", "account", { reason: t.string() });
-		const sdb = orm(new Surreal(), account, follows, blocks);
+		const sdb = orm({} as SurrealConnection, account, follows, blocks);
 		const q = sdb.select("account").return((a) => ({
 			rel: a.id.out("follows", (g) =>
 				g("blocks").where((e) => e.reason.eq("spam")),
@@ -412,7 +413,14 @@ describe("graph traversal — multi-table edges", () => {
 	const mTopic = table("topic", { name: t.string() });
 	// A polymorphic edge: in ∈ {post, user}, out ∈ {tag, topic}.
 	const mentioned = edge(["post", "user"], "mentioned", ["tag", "topic"], {});
-	const mdb = orm(new Surreal(), mPost, mUser, mTag, mTopic, mentioned);
+	const mdb = orm(
+		{} as SurrealConnection,
+		mPost,
+		mUser,
+		mTag,
+		mTopic,
+		mentioned,
+	);
 
 	type Ctx = { orm: typeof mdb; id: symbol };
 

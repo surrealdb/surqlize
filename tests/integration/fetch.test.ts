@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
 import { edge, orm, t, table } from "../../src";
 import { withTestDb } from "./setup";
 
@@ -148,8 +148,9 @@ describe("nested FETCH integration tests", () => {
 	});
 
 	test("infers fields from both polymorphic FETCH forms", () => {
+		// Only the types are checked: no query is sent.
 		const db = orm(
-			new Surreal(),
+			getTestDb().surreal,
 			author,
 			product,
 			comment,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AlreadyExistsError, RecordId } from "surrealdb";
+import { RecordId, SurrealAlreadyExistsError } from "surrealdb";
 import { orm, sleep, t, table } from "../../src";
 import { atLeast, serverVersion } from "../helpers/db";
 import { withTestDb } from "./setup";
@@ -81,7 +81,7 @@ describe("Batch integration tests", () => {
 					db.create("user", "taken").set(userData("Dup")),
 				)
 				.execute(),
-		).rejects.toBeInstanceOf(AlreadyExistsError);
+		).rejects.toBeInstanceOf(SurrealAlreadyExistsError);
 
 		const ids = (await db.select("user")).map((u) => u.id.id);
 		expect(ids).toEqual(["taken"]);
@@ -100,7 +100,7 @@ describe("Batch integration tests", () => {
 				(e: unknown) => e,
 			);
 
-		expect(error).toBeInstanceOf(AlreadyExistsError);
+		expect(error).toBeInstanceOf(SurrealAlreadyExistsError);
 		expect(String((error as Error).message)).not.toMatch(/not executed/i);
 	});
 

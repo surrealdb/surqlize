@@ -1,41 +1,52 @@
 import { describe, expect, test } from "bun:test";
+import { BoundQuery, RecordId, SurrealQueryError } from "surrealdb";
 import {
-	BoundQuery,
-	RecordId,
-	Surreal,
-	type SurrealSession,
-	type TransactionOptions,
-} from "surrealdb";
-import { __display, displayContext, orm, t, table } from "../../../src";
+	__display,
+	displayContext,
+	orm,
+	type SurrealConnection,
+	t,
+	table,
+} from "../../../src";
+
+type CallOptions = {
+	readonly signal?: AbortSignal;
+	readonly requestTimeout?: number | "none";
+};
 
 type TransactionCall = {
 	queries: readonly unknown[];
-	options: TransactionOptions | undefined;
+	options: CallOptions | undefined;
 };
 
 /**
  * A stand-in for the SDK's stateless `transaction()`, which resolves to one
- * result per statement. `signals` records each `withSignal()` the connection is
- * bound through before the transaction is sent.
+ * result per statement, or fails with what `fail` gives for the attempt.
  */
-function mockSurrealTransaction(results: unknown[]) {
+function mockSurrealTransaction(
+	results: unknown[],
+	fail?: (attempt: number) => unknown,
+) {
 	const calls: TransactionCall[] = [];
-	const signals: AbortSignal[] = [];
 	const surreal = {
-		transaction: (
-			queries: readonly unknown[],
-			options?: TransactionOptions,
-		) => {
+		transaction: async (queries: readonly unknown[], options?: CallOptions) => {
 			calls.push({ queries, options });
-			return Promise.resolve(results);
+			const error = fail?.(calls.length);
+			if (error) throw error;
+			return results;
 		},
-		withSignal: (signal: AbortSignal) => {
-			signals.push(signal);
-			return surreal;
-		},
+		withTransaction: () => Promise.reject(new Error("not in these tests")),
 	};
-	return { surreal: surreal as unknown as SurrealSession, calls, signals };
+	return { surreal: surreal as unknown as SurrealConnection, calls };
 }
+
+const conflict = () =>
+	new SurrealQueryError({
+		code: -32000,
+		message: "Transaction conflict: retry the transaction",
+		details: { kind: "TransactionConflict" } as never,
+		statement: undefined,
+	});
 
 describe("BATCH queries", () => {
 	const user = table("user", {
@@ -49,7 +60,7 @@ describe("BATCH queries", () => {
 		body: t.string(),
 	});
 
-	const db = orm(new Surreal(), user, post);
+	const db = orm({} as SurrealConnection, user, post);
 
 	test("generates BEGIN/COMMIT wrapping", () => {
 		const b = db.batch(db.create("user").set({ name: "Alice", age: 30 }));
@@ -219,14 +230,13 @@ describe("BATCH queries", () => {
 			expect(posts).toEqual([]);
 		});
 
-		test("an empty batch sends an empty list, not an empty statement", async () => {
+		test("an empty batch sends nothing and resolves to an empty list", async () => {
 			const { surreal, calls } = mockSurrealTransaction([]);
 			const batchDb = orm(surreal, user, post);
 
 			expect(await batchDb.batch()).toEqual([]);
-			// The SDK resolves `[]` itself, and rejects an empty BoundQuery.
-			expect(calls).toHaveLength(1);
-			expect(calls[0]?.queries).toEqual([]);
+			// The SDK refuses an empty request, so none is made.
+			expect(calls).toHaveLength(0);
 		});
 
 		test("sends no options by default", async () => {
@@ -235,47 +245,67 @@ describe("BATCH queries", () => {
 
 			await batchDb.batch(batchDb.select("user"));
 
-			expect(calls[0]!.options).toEqual({
-				retry: undefined,
-				requestTimeout: undefined,
-			});
+			expect(calls[0]!.options).toEqual({});
 		});
 
-		test(".retry() and .requestTimeout() are forwarded to the transaction", async () => {
+		test(".requestTimeout() is forwarded to the transaction, with 0 as no limit", async () => {
 			const { surreal, calls } = mockSurrealTransaction([[]]);
+			const batchDb = orm(surreal, user, post);
+
+			await batchDb.batch(batchDb.select("user")).requestTimeout(500);
+			await batchDb.batch(batchDb.select("user")).requestTimeout(0);
+
+			expect(calls[0]!.options).toEqual({ requestTimeout: 500 });
+			expect(calls[1]!.options).toEqual({ requestTimeout: "none" });
+		});
+
+		test(".retry() sends the whole batch again after a conflict", async () => {
+			const { surreal, calls } = mockSurrealTransaction([[]], (attempt) =>
+				attempt < 3 ? conflict() : undefined,
+			);
 			const batchDb = orm(surreal, user, post);
 
 			await batchDb
 				.batch(batchDb.select("user"))
-				.retry({ attempts: 3 })
-				.requestTimeout(500);
-			await batchDb.batch(batchDb.select("user")).retry();
+				.retry({ attempts: 3, retryDelay: 1 });
 
-			expect(calls[0]!.options).toEqual({
-				retry: { attempts: 3 },
-				requestTimeout: 500,
-			});
-			expect(calls[1]!.options?.retry).toBe(true);
+			expect(calls).toHaveLength(3);
 		});
 
-		test(".signal() binds the connection to every signal, in order", async () => {
-			const { surreal, signals } = mockSurrealTransaction([[]]);
+		test("without .retry() a conflict fails the batch at once", async () => {
+			const { surreal, calls } = mockSurrealTransaction([[]], () => conflict());
 			const batchDb = orm(surreal, user, post);
-			const first = new AbortController().signal;
-			const second = new AbortController().signal;
 
-			await batchDb.batch(batchDb.select("user")).signal(first).signal(second);
+			await expect(
+				batchDb.batch(batchDb.select("user")).execute(),
+			).rejects.toBeInstanceOf(SurrealQueryError);
+			expect(calls).toHaveLength(1);
+		});
 
-			expect(signals).toEqual([first, second]);
+		test(".signal() passes one signal that aborts when any of them does", async () => {
+			const { surreal, calls } = mockSurrealTransaction([[]]);
+			const batchDb = orm(surreal, user, post);
+			const first = new AbortController();
+			const second = new AbortController();
+
+			await batchDb
+				.batch(batchDb.select("user"))
+				.signal(first.signal)
+				.signal(second.signal);
+
+			const signal = calls[0]!.options?.signal;
+			expect(signal?.aborted).toBe(false);
+			first.abort();
+			expect(signal?.aborted).toBe(true);
 		});
 
 		test("a missing signal is ignored", async () => {
-			const { surreal, signals } = mockSurrealTransaction([[]]);
+			const { surreal, calls } = mockSurrealTransaction([[]]);
 			const batchDb = orm(surreal, user, post);
 
 			await batchDb.batch(batchDb.select("user")).signal(undefined);
 
-			expect(signals).toEqual([]);
+			expect(calls[0]!.options).toEqual({});
 		});
 
 		test("request options are immutable: each call derives a new batch", async () => {
@@ -283,30 +313,22 @@ describe("BATCH queries", () => {
 			const batchDb = orm(surreal, user, post);
 
 			const base = batchDb.batch(batchDb.select("user"));
-			const retried = base.retry();
 			const timed = base.requestTimeout(250);
 
 			await base;
-			await retried;
 			await timed;
 
-			expect(calls[0]!.options?.retry).toBeUndefined();
-			expect(calls[1]!.options?.retry).toBe(true);
-			expect(calls[2]!.options?.retry).toBeUndefined();
-			expect(calls[2]!.options?.requestTimeout).toBe(250);
-			expect(base).not.toBe(retried);
+			expect(calls[0]!.options).toEqual({});
+			expect(calls[1]!.options).toEqual({ requestTimeout: 250 });
+			expect(base).not.toBe(timed);
 		});
 	});
 
 	test("batch() is rejected inside an interactive transaction", async () => {
-		const txn = {
-			query: () => Promise.resolve([]),
-			commit: () => Promise.resolve(),
-			cancel: () => Promise.resolve(),
-		};
 		const surreal = {
-			beginTransaction: () => Promise.resolve(txn),
-		} as unknown as SurrealSession;
+			withTransaction: (body: (tx: object) => Promise<unknown>) =>
+				body({ query: () => Promise.resolve([]) }),
+		} as unknown as SurrealConnection;
 		const txDb = orm(surreal, user, post);
 
 		const tx = await txDb.transaction();

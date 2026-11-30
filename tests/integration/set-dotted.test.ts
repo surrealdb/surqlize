@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { orm, TypeParseError, t, table } from "../../src";
 import { OrmError } from "../../src/error";
+import type { TestSurreal } from "../helpers/db";
 import { withTestDb } from "./setup";
 
 const person = table("person", {
@@ -48,14 +50,21 @@ describe("dotted keys in set() against a live server", () => {
 
 	test("create().set() with a dotted key and no parent object throws before anything is sent", async () => {
 		const { surreal } = getTestDb();
-		const db = orm(surreal, person);
 
+		// The client's calls are read-only: count them through a view of it.
 		let sent = 0;
-		const query = surreal.query.bind(surreal);
-		surreal.query = ((...args: Parameters<typeof query>) => {
-			sent++;
-			return query(...args);
-		}) as typeof surreal.query;
+		const view: TestSurreal = Object.create(surreal);
+		const counted = new Proxy(view, {
+			get(_view, key) {
+				const member: unknown = Reflect.get(surreal, key);
+				if (typeof member !== "function") return member;
+				return (...args: unknown[]) => {
+					sent++;
+					return member.apply(surreal, args);
+				};
+			},
+		});
+		const db = orm(counted, person);
 
 		expect(() =>
 			db.create("person", "b").set({
@@ -66,9 +75,7 @@ describe("dotted keys in set() against a live server", () => {
 		).toThrow(OrmError);
 		expect(sent).toBe(0);
 
-		const [stored] = await surreal
-			.query("SELECT * FROM person:b")
-			.collect<[unknown[]]>();
+		const [stored] = await surreal.query("SELECT * FROM person:b");
 		expect(stored).toEqual([]);
 	});
 
@@ -103,10 +110,12 @@ describe("dotted keys in set() against a live server", () => {
 			.return("none")
 			.execute();
 
-		const [stored] = await surreal
-			.query("SELECT * FROM person:c")
-			.collect<[{ name: unknown }[]]>();
-		expect(stored?.[0]?.name).toEqual({ first: "Cy" });
+		const [stored] = await surreal.query("SELECT * FROM person:c", {
+			decoder: Schema.Tuple([
+				Schema.Array(Schema.Struct({ name: Schema.Unknown })),
+			]),
+		});
+		expect(stored[0]?.name).toEqual({ first: "Cy" });
 		await expect(db.select("person").execute()).rejects.toThrow(TypeParseError);
 	});
 });
