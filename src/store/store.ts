@@ -1,3 +1,4 @@
+import { Deferred, Effect, Exit, Fiber, Stream } from "effect";
 import {
 	isTransactionConflict,
 	RecordId,
@@ -22,6 +23,7 @@ import { applyOverlay } from "./overlay";
 import {
 	type ConnectionSignal,
 	QueryStore,
+	type QueryStoreSources,
 	type StoreSnapshot,
 } from "./query-store";
 
@@ -117,34 +119,34 @@ const isStatusSource = (value: unknown): value is StatusSource =>
 function statusEvents(source: StatusSource): ConnectionEvents {
 	return {
 		subscribe(event, listener) {
-			const stop = new AbortController();
-			void followStatus(source, stop.signal, (happened) => {
-				if (happened === event) listener();
-			});
-			return () => stop.abort();
+			const following = Effect.runFork(
+				followStatus(source, (happened) => {
+					if (happened === event) listener();
+				}),
+			);
+			return () => {
+				Effect.runFork(Fiber.interrupt(following));
+			};
 		},
 	};
 }
 
-/** Call `onEvent` for each change of `source`'s status after the first, until `signal` aborts. */
-async function followStatus(
+/** Call `onEvent` for each change of `source`'s status after the first, until interrupted. */
+const followStatus = (
 	source: StatusSource,
-	signal: AbortSignal,
 	onEvent: (event: "connected" | "reconnecting" | "disconnected") => void,
-): Promise<void> {
-	let first = true;
-	try {
-		for await (const status of source.statusChanges({ signal })) {
-			if (first) {
-				first = false;
-			} else if (status !== "connecting") {
-				onEvent(status === "closed" ? "disconnected" : status);
-			}
-		}
-	} catch {
-		// The loop ends when the subscription is stopped or the client closes.
-	}
-}
+): Effect.Effect<void> =>
+	Stream.fromAsyncIterable(source.statusChanges(), (error) => error).pipe(
+		Stream.drop(1),
+		Stream.runForEach((status) =>
+			Effect.sync(() => {
+				if (status !== "connecting")
+					onEvent(status === "closed" ? "disconnected" : status);
+			}),
+		),
+		// The stream ends when the subscription is stopped or the client closes.
+		Effect.ignore,
+	);
 
 /** A stable key for a query: its text and what it binds. */
 function keyOf(text: string, bindings: unknown): string {
@@ -243,7 +245,8 @@ export class Store<O extends Orm> {
 	readonly #outbox: Outbox;
 	readonly #gate: (() => Promise<void>) | undefined;
 	#gateOpen: boolean;
-	#opening: Promise<void> | undefined;
+	/** The call of the gate in progress, if there is one. */
+	#opening: Deferred.Deferred<void, unknown> | undefined;
 
 	/**
 	 * Writes that have not been accepted by the database yet, oldest first. The
@@ -284,7 +287,7 @@ export class Store<O extends Orm> {
 			isOnline: () =>
 				(this.#connection === undefined || this.#online) && this.#gateOpen,
 			onWrite: () => {
-				if (!this.#gateOpen) void this.#open().catch(() => {});
+				if (!this.#gateOpen) Effect.runFork(Effect.ignore(this.#open()));
 			},
 			retry: {
 				minMs: options.retry?.minMs ?? 500,
@@ -339,31 +342,43 @@ export class Store<O extends Orm> {
 	 * is made at a time, and a failed one is forgotten, so the next need tries
 	 * again. Writes that were held are sent once it has opened.
 	 */
-	#open(): Promise<void> {
-		this.#opening ??= (async () => this.#gate?.())().then(
-			() => {
-				this.#opening = undefined;
-				this.#gateOpen = true;
-				void this.#outbox.flush();
-			},
-			(error) => {
-				this.#opening = undefined;
-				throw error;
-			},
-		);
-		return this.#opening;
+	#open(): Effect.Effect<void, unknown> {
+		return Effect.suspend(() => {
+			if (this.#gateOpen) return Effect.void;
+			if (this.#opening === undefined) {
+				const opening = Deferred.makeUnsafe<void, unknown>();
+				this.#opening = opening;
+				const gate = this.#gate;
+				Effect.runFork(
+					Effect.tryPromise({
+						try: () => gate?.() ?? Promise.resolve(),
+						catch: (error) => error,
+					}).pipe(
+						Effect.exit,
+						Effect.flatMap((exit) =>
+							Effect.sync(() => {
+								this.#opening = undefined;
+								if (Exit.isSuccess(exit)) {
+									this.#gateOpen = true;
+									Effect.runFork(this.#outbox.flushEffect);
+								}
+								Deferred.doneUnsafe(opening, exit);
+							}),
+						),
+					),
+				);
+			}
+			return Deferred.await(this.#opening);
+		});
 	}
 
 	/** `run`, after the gate has opened. Not wrapped at all when there is no gate. */
-	#gated<T>(run: () => Promise<T>): () => Promise<T> {
+	#gated<T, E>(run: Effect.Effect<T, E>): Effect.Effect<T, unknown> {
 		if (!this.#gate) return run;
-		return async () => {
-			if (!this.#gateOpen) await this.#open();
-			return run();
-		};
+		return Effect.andThen(this.#open(), run);
 	}
 
-	async #send(op: OutboxOp): Promise<unknown> {
+	#send(op: OutboxOp): Effect.Effect<unknown, unknown> {
 		const db = this.db as unknown as Record<
 			string,
 			(
@@ -375,23 +390,33 @@ export class Store<O extends Orm> {
 				execute(): Promise<unknown[]>;
 			}
 		>;
-		if (op.kind === "delete") {
-			await db.delete?.(op.table, op.id)?.execute();
-			return undefined;
-		}
-		// A create is an upsert of the whole record, so sending it again after a
-		// lost answer leaves the same record rather than failing as a duplicate.
-		const query =
-			op.kind === "create"
-				? db.upsert?.(op.table, op.id)?.content(op.data ?? {})
-				: db.update?.(op.table, op.id)?.merge(op.data ?? {});
-		const [row] = (await query?.execute()) ?? [];
-		if (row === undefined) {
-			throw new OrmError(
-				`${op.table}:${String(op.id)} does not exist, so it cannot be updated`,
+		const executed = (
+			query: { execute(): Promise<unknown[]> } | undefined,
+		): Effect.Effect<unknown[], unknown> =>
+			Effect.tryPromise({
+				try: () => query?.execute() ?? Promise.resolve([]),
+				catch: (error) => error,
+			});
+		return Effect.suspend(() => {
+			if (op.kind === "delete") {
+				return Effect.as(executed(db.delete?.(op.table, op.id)), undefined);
+			}
+			// A create is an upsert of the whole record, so sending it again after a
+			// lost answer leaves the same record rather than failing as a duplicate.
+			const query =
+				op.kind === "create"
+					? db.upsert?.(op.table, op.id)?.content(op.data ?? {})
+					: db.update?.(op.table, op.id)?.merge(op.data ?? {});
+			return Effect.flatMap(executed(query), ([row]) =>
+				row === undefined
+					? Effect.fail(
+							new OrmError(
+								`${op.table}:${String(op.id)} does not exist, so it cannot be updated`,
+							),
+						)
+					: Effect.succeed(row),
 			);
-		}
-		return row;
+		});
 	}
 
 	/** Record the result of an accepted write in every running query of its table. */
@@ -447,7 +472,7 @@ export class Store<O extends Orm> {
 		const db = this.db as Orm;
 		const select = (db.select as (tb: string) => unknown)(tb);
 		const query = (build ? build(select as never) : select) as {
-			execute(): Promise<unknown>;
+			execute(): PromiseLike<unknown>;
 			prepare(): { query: string; bindings: unknown };
 		};
 		// A query that is a plain filter can be checked against records on the
@@ -464,59 +489,76 @@ export class Store<O extends Orm> {
 		if (existing) return existing.query;
 
 		let stop = () => {};
-		const store = new QueryStore<unknown>({
-			table: tb,
-			mode: build ? "refetch" : "direct",
-			overlay: {
-				apply: (rows, direct) => {
-					const ops = this.#outbox.forTable(tb);
-					if (direct) return applyOverlay(rows, ops, recordKey, true);
-					if (!filter) return applyOverlay(rows, ops, recordKey, false);
-					return applyOverlay(
-						rows,
-						ops,
-						recordKey,
-						(row) =>
-							!filter.ordered &&
-							matchesWhere(filter.where, row, { partial: true }) === true,
-						(row) => matchesWhere(filter.where, row) !== false,
-					);
-				},
-				subscribe: this.#outbox.subscribe,
-			},
-			membership: filter ? (row) => matchesWhere(filter.where, row) : undefined,
-			insertable: filter ? !filter.ordered : false,
-			fetch: this.#gated(async () => {
-				const result = await query.execute();
-				if (Array.isArray(result)) return result;
-				return result == null ? [] : [result];
-			}),
+		const sources: QueryStoreSources<unknown> = {
+			fetch: this.#gated(
+				Effect.map(
+					Effect.tryPromise({
+						try: () => query.execute(),
+						catch: (error) => error,
+					}),
+					(result) =>
+						Array.isArray(result) ? result : result == null ? [] : [result],
+				),
+			),
 			live: (handler) =>
-				this.#gated(() =>
-					(
-						db.live as (tb: string) => {
-							subscribe(
-								h: (m: LiveMessage<unknown>) => void,
-							): Promise<() => void>;
-						}
-					)(tb).subscribe(handler),
-				)(),
-			// A row with no key is the record of no write.
-			keyOf: (row) => recordKey(row) ?? "",
-			keyOfId: (id) => String(id),
-			sort: options.sort as ((a: unknown, b: unknown) => number) | undefined,
-			onConnection: this.#connection && ((listener) => this.#listen(listener)),
-			// A query that was stopped and replaced can still stop again, when a holder
-			// of it subscribes and leaves: it must not forget the one that replaced it.
-			onDispose: () => {
-				if (this.#stores.get(key)?.query === store) this.#stores.delete(key);
+				this.#gated(
+					Effect.tryPromise({
+						try: () =>
+							(
+								db.live as (tb: string) => {
+									subscribe(
+										h: (m: LiveMessage<unknown>) => void,
+									): Promise<() => void>;
+								}
+							)(tb).subscribe(handler),
+						catch: (error) => error,
+					}),
+				),
+		};
+		const store = new QueryStore<unknown>(
+			{
+				table: tb,
+				mode: build ? "refetch" : "direct",
+				overlay: {
+					apply: (rows, direct) => {
+						const ops = this.#outbox.forTable(tb);
+						if (direct) return applyOverlay(rows, ops, recordKey, true);
+						if (!filter) return applyOverlay(rows, ops, recordKey, false);
+						return applyOverlay(
+							rows,
+							ops,
+							recordKey,
+							(row) =>
+								!filter.ordered &&
+								matchesWhere(filter.where, row, { partial: true }) === true,
+							(row) => matchesWhere(filter.where, row) !== false,
+						);
+					},
+					subscribe: this.#outbox.subscribe,
+				},
+				membership: filter
+					? (row) => matchesWhere(filter.where, row)
+					: undefined,
+				insertable: filter ? !filter.ordered : false,
+				// A row with no key is the record of no write.
+				keyOf: (row) => recordKey(row) ?? "",
+				keyOfId: (id) => String(id),
+				sort: options.sort as ((a: unknown, b: unknown) => number) | undefined,
+				onConnection:
+					this.#connection && ((listener) => this.#listen(listener)),
+				// A query that was stopped and replaced can still stop again, when a holder
+				// of it subscribes and leaves: it must not forget the one that replaced it.
+				onDispose: () => {
+					if (this.#stores.get(key)?.query === store) this.#stores.delete(key);
+				},
+				registerStop: (stopQuery) => {
+					stop = stopQuery;
+				},
+				idleMs: this.#idleMs,
+				debounceMs: this.#debounceMs,
 			},
-			registerStop: (stopQuery) => {
-				stop = stopQuery;
-			},
-			idleMs: this.#idleMs,
-			debounceMs: this.#debounceMs,
-		});
+			sources,
+		);
 		this.#stores.set(key, { query: store, stop });
 		return store;
 	}
@@ -526,7 +568,12 @@ export class Store<O extends Orm> {
 		const offs = [
 			// Writes go first, so that the read that follows includes them.
 			connection.subscribe("connected", () => {
-				void this.#outbox.flush().finally(() => listener("connected"));
+				Effect.runFork(
+					Effect.ensuring(
+						this.#outbox.flushEffect,
+						Effect.sync(() => listener("connected")),
+					),
+				);
 			}),
 			connection.subscribe("reconnecting", () => listener("disconnected")),
 			connection.subscribe("disconnected", () => listener("disconnected")),

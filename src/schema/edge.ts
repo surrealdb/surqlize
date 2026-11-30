@@ -1,3 +1,4 @@
+import type { Schema } from "effect";
 import type { CreateInput, WriteData } from "../query/modification-methods";
 import {
 	type AbstractType,
@@ -105,6 +106,21 @@ export class EdgeSchema<
 	get schema(): GetEdgeSchemaType<From, Tb, To, Fd> {
 		if (!this._schemaCache) this._schemaCache = t.object(this.fields);
 		return this._schemaCache;
+	}
+
+	/**
+	 * This edge as an Effect Schema: a Struct of its fields' Schemas, `id`,
+	 * `in` and `out` among them. Decoding a row gives what a select returns;
+	 * its type side is what {@link validate} checks.
+	 */
+	get effectSchema(): Schema.Codec<
+		GetEdgeInferType<From, Tb, To, Fd>,
+		unknown
+	> {
+		return this.schema.effectSchema as unknown as Schema.Codec<
+			GetEdgeInferType<From, Tb, To, Fd>,
+			unknown
+		>;
 	}
 
 	/** Type-guard that checks whether a value matches this edge's schema. */

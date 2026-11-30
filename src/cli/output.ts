@@ -6,6 +6,8 @@
  * piping to a file or a CI log stays readable.
  */
 
+import { Effect } from "effect";
+
 const enabled =
 	process.stdout.isTTY === true &&
 	!process.env.NO_COLOR &&
@@ -50,3 +52,13 @@ export function printStatements(statements: string[]): void {
 		);
 	}
 }
+
+/** The same output, each line an Effect, for the CLI's program. */
+export const say = {
+	info: (message: string) => Effect.sync(() => info(message)),
+	success: (message: string) => Effect.sync(() => success(message)),
+	warn: (message: string) => Effect.sync(() => warn(message)),
+	fail: (message: string) => Effect.sync(() => fail(message)),
+	statements: (statements: string[]) =>
+		Effect.sync(() => printStatements(statements)),
+};

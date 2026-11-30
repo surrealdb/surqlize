@@ -1,10 +1,21 @@
+import { Clock, Effect } from "effect";
 import { RecordId } from "surrealdb";
-import { OrmError } from "../error";
 import type { QueryConnection } from "../query/request";
 import type { DefinableSchema } from "../schema/ddl/define";
 import type { DatabaseEntity } from "../schema/ddl/entities";
 import { type Diff, type DiffOptions, diff } from "./diff";
-import { introspect, MIGRATIONS_TABLE } from "./introspect";
+import {
+	attempt,
+	IrreversibleMigrationError,
+	type MigrateFailure,
+	MigrationModifiedError,
+	type MigratorOrmError,
+	migratorOrmError,
+	type RollbackFailure,
+	type Send,
+	sendThrough,
+} from "./errors";
+import { introspectWith, MIGRATIONS_TABLE } from "./introspect";
 import { unrestorableAccess } from "./secrets";
 
 /** A migration that has been applied, as recorded in the database. */
@@ -36,15 +47,12 @@ export interface MigrationPlan extends Diff {
  * @param schemas - The tables and edges the schema declares
  * @param options - How to treat undeclared tables and fields
  */
-export async function plan(
+export function plan(
 	surreal: QueryConnection,
 	schemas: (DefinableSchema | DatabaseEntity)[],
 	options: DiffOptions = {},
 ): Promise<MigrationPlan> {
-	const current = await introspect(surreal);
-	const result = diff(schemas, current, options);
-
-	return { ...result, hasChanges: result.up.length > 0 };
+	return Effect.runPromise(planWith(sendThrough(surreal), schemas, options));
 }
 
 /**
@@ -59,18 +67,12 @@ export async function plan(
  * @param options - How to treat undeclared tables and fields
  * @returns The migration that was recorded, or null when nothing needed doing
  */
-export async function migrate(
+export function migrate(
 	surreal: QueryConnection,
 	schemas: (DefinableSchema | DatabaseEntity)[],
 	options: DiffOptions = {},
 ): Promise<AppliedMigration | null> {
-	const pending = await plan(surreal, schemas, options);
-	if (!pending.hasChanges) return null;
-
-	await ensureMigrationsTable(surreal);
-	await surreal.query(pending.up.join("\n"));
-
-	return record(surreal, pending);
+	return Effect.runPromise(migrateWith(sendThrough(surreal), schemas, options));
 }
 
 /**
@@ -83,21 +85,10 @@ export async function migrate(
  * @param surreal - A session pointed at the target namespace and database
  * @returns The migration that was undone, or null when there is no history
  */
-export async function rollback(
+export function rollback(
 	surreal: QueryConnection,
 ): Promise<AppliedMigration | null> {
-	const history = await applied(surreal);
-	const last = history.at(-1);
-	if (!last) return null;
-
-	assertRollbackable(last);
-
-	if (last.down.length) await surreal.query(last.down.join("\n"));
-	await surreal.query(`DELETE ${MIGRATIONS_TABLE} WHERE id = $id;`, {
-		bindings: { id: last.id },
-	});
-
-	return last;
+	return Effect.runPromise(rollbackWith(sendThrough(surreal)));
 }
 
 /**
@@ -105,17 +96,71 @@ export async function rollback(
  *
  * @param surreal - A session pointed at the target namespace and database
  */
-export async function applied(
-	surreal: QueryConnection,
-): Promise<AppliedMigration[]> {
-	await ensureMigrationsTable(surreal);
-
-	const [rows] = await surreal.query(
-		`SELECT * FROM ${MIGRATIONS_TABLE} ORDER BY appliedAt ASC;`,
-	);
-
-	return rows === undefined || rows === null ? [] : appliedMigrations(rows);
+export function applied(surreal: QueryConnection): Promise<AppliedMigration[]> {
+	return Effect.runPromise(appliedWith(sendThrough(surreal)));
 }
+
+/** {@link plan}, sending through `send`. */
+export const planWith = (
+	send: Send,
+	schemas: (DefinableSchema | DatabaseEntity)[],
+	options: DiffOptions = {},
+): Effect.Effect<MigrationPlan, MigrateFailure> =>
+	Effect.gen(function* () {
+		const current = yield* introspectWith(send);
+		const result = yield* attempt(() => diff(schemas, current, options));
+
+		return { ...result, hasChanges: result.up.length > 0 };
+	});
+
+/** {@link migrate}, sending through `send`. */
+export const migrateWith = (
+	send: Send,
+	schemas: (DefinableSchema | DatabaseEntity)[],
+	options: DiffOptions = {},
+): Effect.Effect<AppliedMigration | null, MigrateFailure> =>
+	Effect.gen(function* () {
+		const pending = yield* planWith(send, schemas, options);
+		if (!pending.hasChanges) return null;
+
+		yield* ensureMigrationsTable(send);
+		yield* send(pending.up.join("\n"));
+
+		return yield* record(send, pending);
+	});
+
+/** {@link rollback}, sending through `send`. */
+export const rollbackWith = (
+	send: Send,
+): Effect.Effect<AppliedMigration | null, RollbackFailure> =>
+	Effect.gen(function* () {
+		const history = yield* appliedWith(send);
+		const last = history.at(-1);
+		if (!last) return null;
+
+		yield* rollbackable(last);
+
+		if (last.down.length) yield* send(last.down.join("\n"));
+		yield* send(`DELETE ${MIGRATIONS_TABLE} WHERE id = $id;`, { id: last.id });
+
+		return last;
+	});
+
+/** {@link applied}, sending through `send`. */
+export const appliedWith = (
+	send: Send,
+): Effect.Effect<AppliedMigration[], MigrateFailure> =>
+	Effect.gen(function* () {
+		yield* ensureMigrationsTable(send);
+
+		const [rows] = yield* send(
+			`SELECT * FROM ${MIGRATIONS_TABLE} ORDER BY appliedAt ASC;`,
+		);
+
+		return rows === undefined || rows === null
+			? []
+			: yield* appliedMigrations(rows);
+	});
 
 /**
  * A digest of the statements a migration applied.
@@ -139,72 +184,97 @@ export function checksum(statements: string[]): string {
 }
 
 /** Create the migrations table if it is not there yet. */
-async function ensureMigrationsTable(surreal: QueryConnection): Promise<void> {
-	await surreal.query(
-		`DEFINE TABLE IF NOT EXISTS ${MIGRATIONS_TABLE} SCHEMALESS;`,
-	);
-}
+const ensureMigrationsTable = (send: Send) =>
+	send(`DEFINE TABLE IF NOT EXISTS ${MIGRATIONS_TABLE} SCHEMALESS;`);
 
 /** Write a migration into the history. */
-async function record(
-	surreal: QueryConnection,
+const record = (
+	send: Send,
 	pending: MigrationPlan,
-): Promise<AppliedMigration> {
-	const migration: Omit<AppliedMigration, "id"> = {
-		appliedAt: new Date().toISOString(),
-		// What is recorded is what can be shown, so the history never holds a key,
-		// and the checksum is over that text, which a rollback can recompute.
-		up: pending.display,
-		down: pending.down,
-		checksum: checksum(pending.display),
-	};
+): Effect.Effect<AppliedMigration, MigrateFailure> =>
+	Effect.gen(function* () {
+		const now = yield* Clock.currentTimeMillis;
+		const migration: Omit<AppliedMigration, "id"> = {
+			appliedAt: new Date(now).toISOString(),
+			// What is recorded is what can be shown, so the history never holds a
+			// key, and the checksum is over that text, which a rollback can recompute.
+			up: pending.display,
+			down: pending.down,
+			checksum: checksum(pending.display),
+		};
 
-	const [created] = await surreal.query(
-		`CREATE ${MIGRATIONS_TABLE} CONTENT $migration;`,
-		{ bindings: { migration } },
-	);
-
-	const [record] = appliedMigrations(created);
-	if (!record) {
-		throw new OrmError(
-			`Recording the migration in ${MIGRATIONS_TABLE} gave no record`,
+		const [created] = yield* send(
+			`CREATE ${MIGRATIONS_TABLE} CONTENT $migration;`,
+			{ migration },
 		);
-	}
-	return record;
-}
+
+		const [record] = yield* appliedMigrations(created);
+		if (!record) {
+			return yield* Effect.fail(
+				migratorOrmError(
+					`Recording the migration in ${MIGRATIONS_TABLE} gave no record`,
+				),
+			);
+		}
+		return record;
+	});
 
 /**
  * Throw if a recorded migration cannot be rolled back as it stands.
  *
  * Exported for the CLI, which checks before it shows what a rollback would run.
+ *
+ * @throws {MigrationModifiedError} If its statements no longer match its checksum
+ * @throws {IrreversibleMigrationError} If it would restore a hidden access key
  */
 export function assertRollbackable(migration: AppliedMigration): void {
-	verifyChecksum(migration);
+	const refused = refusal(migration);
+	if (refused !== undefined) throw refused;
+}
+
+/**
+ * Succeed if a recorded migration can be rolled back as it stands, and fail
+ * with the reason it cannot otherwise.
+ */
+export const rollbackable = (
+	migration: AppliedMigration,
+): Effect.Effect<void, MigrationModifiedError | IrreversibleMigrationError> =>
+	Effect.suspend(() => {
+		const refused = refusal(migration);
+		return refused === undefined ? Effect.void : Effect.fail(refused);
+	});
+
+/** Why a recorded migration cannot be rolled back, if it cannot. */
+function refusal(
+	migration: AppliedMigration,
+): MigrationModifiedError | IrreversibleMigrationError | undefined {
+	const actual = checksum(migration.up);
+	if (actual !== migration.checksum) {
+		return new MigrationModifiedError({
+			message:
+				`Migration ${migration.id} has been modified since it was applied ` +
+				`(expected checksum ${migration.checksum}, got ${actual}). ` +
+				"Rolling it back would not undo what actually ran.",
+			migration,
+			actual,
+		});
+	}
 
 	// Read from `down` whatever the migration's age: one written before keys were
 	// hidden holds the text the database reports, one written since holds a note.
 	const hidden = unrestorableAccess(migration.down);
-	if (hidden === undefined) return;
+	if (hidden === undefined) return undefined;
 
-	throw new Error(
-		`Migration ${migration.id} cannot be rolled back: it would restore the ` +
+	return new IrreversibleMigrationError({
+		message:
+			`Migration ${migration.id} cannot be rolled back: it would restore the ` +
 			`access method ${hidden}, and its keys cannot be read from the database. ` +
 			"Restoring it from what the database reports would set its key to the " +
 			"text [REDACTED], which anyone can sign a token with. Recreate it by " +
 			`hand with a key of your own, then delete this migration from ${MIGRATIONS_TABLE}.`,
-	);
-}
-
-/** Throw if a recorded migration no longer matches its checksum. */
-function verifyChecksum(migration: AppliedMigration): void {
-	const actual = checksum(migration.up);
-	if (actual === migration.checksum) return;
-
-	throw new Error(
-		`Migration ${migration.id} has been modified since it was applied ` +
-			`(expected checksum ${migration.checksum}, got ${actual}). ` +
-			"Rolling it back would not undo what actually ran.",
-	);
+		migration,
+		access: hidden,
+	});
 }
 
 const isStrings = (value: unknown): value is string[] =>
@@ -214,28 +284,37 @@ const isStrings = (value: unknown): value is string[] =>
  * Read the rows of the migrations table, refusing one that is not a recorded
  * migration rather than handing on a wrong shape.
  */
-function appliedMigrations(rows: unknown): AppliedMigration[] {
-	if (!Array.isArray(rows)) {
-		throw new OrmError(
-			`Expected the rows of ${MIGRATIONS_TABLE}, got ${typeof rows}`,
-		);
-	}
-	return rows.map((row: unknown, index) => {
-		const { id, appliedAt, up, down, checksum } = (row ?? {}) as Record<
-			string,
-			unknown
-		>;
-		if (
-			!(id instanceof RecordId || typeof id === "string") ||
-			typeof appliedAt !== "string" ||
-			!isStrings(up) ||
-			!isStrings(down) ||
-			typeof checksum !== "string"
-		) {
-			throw new OrmError(
-				`Row ${index} of ${MIGRATIONS_TABLE} is not a recorded migration`,
+const appliedMigrations = (
+	rows: unknown,
+): Effect.Effect<AppliedMigration[], MigratorOrmError> =>
+	Effect.suspend(() => {
+		if (!Array.isArray(rows)) {
+			return Effect.fail(
+				migratorOrmError(
+					`Expected the rows of ${MIGRATIONS_TABLE}, got ${typeof rows}`,
+				),
 			);
 		}
-		return { id, appliedAt, up, down, checksum };
+		const read: AppliedMigration[] = [];
+		for (const [index, row] of rows.entries()) {
+			const { id, appliedAt, up, down, checksum } = (row ?? {}) as Record<
+				string,
+				unknown
+			>;
+			if (
+				!(id instanceof RecordId || typeof id === "string") ||
+				typeof appliedAt !== "string" ||
+				!isStrings(up) ||
+				!isStrings(down) ||
+				typeof checksum !== "string"
+			) {
+				return Effect.fail(
+					migratorOrmError(
+						`Row ${index} of ${MIGRATIONS_TABLE} is not a recorded migration`,
+					),
+				);
+			}
+			read.push({ id, appliedAt, up, down, checksum });
+		}
+		return Effect.succeed(read);
 	});
-}

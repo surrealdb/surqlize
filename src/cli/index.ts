@@ -1,21 +1,30 @@
 import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { Redacted, Schedule } from "effect";
 import {
-	type Capability,
+	Cause,
+	Context,
+	Data,
+	Duration,
+	Effect,
+	Layer,
+	Redacted,
+	Schedule,
+} from "effect";
+import {
+	Auth,
 	Database,
 	isHttpUrl,
 	isWebSocketUrl,
 	Namespace,
+	Surreal,
 	SurrealAuthenticationError,
 } from "surrealdb";
-import { SurrealClient } from "surrealdb/promise";
-import { applied, migrate, plan, rollback } from "../migrator";
-import { assertRollbackable } from "../migrator/migrate";
-import { availableEnvironments, type CliConfig, loadConfig } from "./config";
-import { fail, info, printStatements, style, success, warn } from "./output";
-import { type Definition, loadDefinitions } from "./schema";
+import { Migrator } from "../migrator";
+import { rollbackable } from "../migrator/migrate";
+import { type CliConfig, listEnvironments, resolveConfig } from "./config";
+import { fail, say, style } from "./output";
+import { type Definition, readDefinitions } from "./schema";
 
 const USAGE = `
 ${style.bold("surqlize")} — schema migrations for SurrealDB
@@ -70,47 +79,59 @@ const OPTIONS = {
  * @param argv - Arguments after the executable and script name
  * @returns The process exit code
  */
-export async function run(
-	argv: string[] = process.argv.slice(2),
-): Promise<number> {
-	let parsed: {
-		values: Record<string, string | boolean | undefined>;
-		positionals: string[];
-	};
-
-	try {
-		parsed = parseArgs({
-			args: argv,
-			options: OPTIONS,
-			allowPositionals: true,
-		});
-	} catch (error) {
-		fail(error instanceof Error ? error.message : String(error));
-		return 1;
-	}
-
-	const command = parsed.positionals[0];
-	const flags = parsed.values;
-
-	if (flags.help || !command) {
-		info(USAGE);
-		// Asking for help is a successful invocation; being given nothing is not.
-		return flags.help ? 0 : 1;
-	}
-
-	try {
-		return await dispatch(command, flags);
-	} catch (error) {
-		fail(error instanceof Error ? error.message : String(error));
-		return 1;
-	}
+export function run(argv: string[] = process.argv.slice(2)): Promise<number> {
+	return Effect.runPromise(main(argv));
 }
 
+/**
+ * The CLI, as an Effect program: it succeeds with the process exit code. A
+ * failure of a command, or a defect, is reported as its message and exits 1.
+ *
+ * @param argv - Arguments after the executable and script name
+ */
+export const main = (argv: string[]): Effect.Effect<number> =>
+	Effect.suspend(() => {
+		let parsed: {
+			values: Record<string, string | boolean | undefined>;
+			positionals: string[];
+		};
+
+		try {
+			parsed = parseArgs({
+				args: argv,
+				options: OPTIONS,
+				allowPositionals: true,
+			});
+		} catch (error) {
+			return say
+				.fail(error instanceof Error ? error.message : String(error))
+				.pipe(Effect.as(1));
+		}
+
+		const command = parsed.positionals[0];
+		const flags = parsed.values;
+
+		if (flags.help || !command) {
+			// Asking for help is a successful invocation; being given nothing is not.
+			return say.info(USAGE).pipe(Effect.as(flags.help ? 0 : 1));
+		}
+
+		return dispatch(command, flags);
+	}).pipe(
+		Effect.catchCause((cause) =>
+			Effect.sync(() => {
+				const error = Cause.squash(cause);
+				fail(error instanceof Error ? error.message : String(error));
+				return 1;
+			}),
+		),
+	);
+
 /** Route a command to its handler. */
-async function dispatch(
+function dispatch(
 	command: string,
 	flags: Record<string, string | boolean | undefined>,
-): Promise<number> {
+): Effect.Effect<number, unknown> {
 	const overrides = {
 		url: flags.url as string | undefined,
 		namespace: flags.namespace as string | undefined,
@@ -121,6 +142,7 @@ async function dispatch(
 	};
 
 	const environment = flags.env as string | undefined;
+	const config = resolveConfig(overrides, process.cwd(), environment);
 
 	const options = {
 		removeMissing: flags["remove-missing"] === true,
@@ -131,43 +153,35 @@ async function dispatch(
 		case "init":
 			return initCommand();
 		case "config":
-			return configCommand(
-				await loadConfig(overrides, process.cwd(), environment),
-				environment,
-			);
+			return Effect.flatMap(config, (c) => configCommand(c, environment));
 		case "validate":
-			return validateCommand(
-				await loadConfig(overrides, process.cwd(), environment),
-			);
+			return Effect.flatMap(config, validateCommand);
 		case "plan":
 		case "diff":
-			return planCommand(
-				await loadConfig(overrides, process.cwd(), environment),
-				options,
-			);
+			return Effect.flatMap(config, (c) => planCommand(c, options));
 		case "migrate":
-			return migrateCommand(
-				await loadConfig(overrides, process.cwd(), environment),
-				options,
-			);
+			return Effect.flatMap(config, (c) => migrateCommand(c, options));
 		case "status":
-			return statusCommand(
-				await loadConfig(overrides, process.cwd(), environment),
-			);
+			return Effect.flatMap(config, statusCommand);
 		case "rollback":
-			return rollbackCommand(
-				await loadConfig(overrides, process.cwd(), environment),
-				options,
-			);
+			return Effect.flatMap(config, (c) => rollbackCommand(c, options));
 		default:
-			fail(`Unknown command: ${command}`);
-			info(USAGE);
-			return 1;
+			return Effect.gen(function* () {
+				yield* say.fail(`Unknown command: ${command}`);
+				yield* say.info(USAGE);
+				return 1;
+			});
 	}
 }
 
 /** How long to wait for a connection before giving up. */
-const CONNECT_TIMEOUT_MS = 10_000;
+const CONNECT_TIMEOUT = Duration.seconds(10);
+
+/** Why the CLI could not reach the database: what it prints. */
+class ConnectError extends Data.TaggedError("ConnectError")<{
+	readonly message: string;
+	readonly cause: unknown;
+}> {}
 
 /**
  * What an error says. A failed dial carries no message of its own, only the
@@ -191,8 +205,7 @@ function reasonOf(error: unknown): string {
 }
 
 /**
- * Open a client at the configured address, signed in, making one attempt
- * within the deadline.
+ * The client at the configured address, signed in, making one attempt.
  *
  * The address is typed by its scheme, so a URL from configuration is checked
  * here. A WebSocket client would retry a refused connection on its own
@@ -200,38 +213,89 @@ function reasonOf(error: unknown): string {
  * mistyped URL would hang with nothing on screen. `Schedule.recurs(0)` makes
  * one attempt. HTTP has no connection to retry.
  *
- * The credentials go to `connect` rather than to a `signin` after it, so the
- * session is authenticated as it is made and a refused sign-in rejects here.
+ * The credentials are the session's `auth`, so the session is authenticated
+ * as it is made and a refused sign-in fails the layer.
  */
-function open(config: CliConfig): Promise<Client> {
-	const options = {
-		timeout: CONNECT_TIMEOUT_MS,
-		auth: () => ({
+function transport(config: CliConfig): Layer.Layer<Surreal, unknown> {
+	const auth = Auth.provider(
+		Effect.succeed({
 			username: config.username,
 			password: Redacted.make(config.password),
 		}),
-	};
+	);
 	const { url } = config;
 
 	if (isWebSocketUrl(url))
-		return SurrealClient.connect(url, {
-			...options,
+		return Surreal.layerWebSocket(url, {
+			auth,
 			reconnect: Schedule.recurs(0),
 		});
 	// An HTTP client has neither sessions, live queries nor interactive
 	// transactions. The migrator sends only `query`, which it has, so the CLI
 	// keeps taking an HTTP address.
-	if (isHttpUrl(url)) return SurrealClient.connect(url, options);
+	if (isHttpUrl(url)) return Surreal.layerHttp(url, { auth });
 
-	return Promise.reject(
-		new Error("the address must start with ws://, wss://, http:// or https://"),
+	return Layer.effect(
+		Surreal,
+		Effect.fail(
+			new Error(
+				"the address must start with ws://, wss://, http:// or https://",
+			),
+		),
 	);
 }
 
-/** A client the CLI opened: the type a WebSocket or an HTTP address gives. */
-type Client =
-	| SurrealClient<Capability.All>
-	| SurrealClient<Capability.Endpoints | Capability.Transfer>;
+/**
+ * The connection, as a scoped layer: the SDK's `Surreal` service, signed in
+ * and pointed at the configured namespace and database, and closed when the
+ * program it is provided to ends, however it ends.
+ *
+ * The selection is made with `use` once connected, not in the client's
+ * configuration: over WebSocket the server defines the namespace and database
+ * a `use` names, as 2.x's `use` did, while a selection given to the client
+ * must already exist. A connection that fails or runs out of time has
+ * released what it opened by the time the failure is reported.
+ */
+export function connection(config: CliConfig): Layer.Layer<Surreal, unknown> {
+	return Layer.effect(
+		Surreal,
+		Effect.gen(function* () {
+			const services = yield* Layer.build(transport(config)).pipe(
+				Effect.timeoutOrElse({
+					duration: CONNECT_TIMEOUT,
+					orElse: () =>
+						Effect.fail(
+							new ConnectError({
+								message: `Could not reach ${config.url} within ${Duration.toSeconds(CONNECT_TIMEOUT)}s.`,
+								cause: undefined,
+							}),
+						),
+				}),
+				Effect.mapError((error) =>
+					// A refused sign-in is the server's answer, not a failure to
+					// connect, and a timeout already says where it was trying.
+					error instanceof SurrealAuthenticationError ||
+					error instanceof ConnectError
+						? error
+						: // The address goes in the message: the driver reports a
+							// refused connection without saying where it was trying to reach.
+							new ConnectError({
+								message: `Could not connect to ${config.url}: ${reasonOf(error)}`,
+								cause: error,
+							}),
+				),
+			);
+			const surreal = Context.get(services, Surreal);
+
+			yield* surreal.use({
+				namespace: Namespace(config.namespace),
+				database: Database(config.database),
+			});
+
+			return surreal;
+		}),
+	);
+}
 
 /** The name of each definition, for reporting what a schema declares. */
 function names(definitions: Definition[]): string[] {
@@ -240,96 +304,61 @@ function names(definitions: Definition[]): string[] {
 	);
 }
 
-/**
- * Connect a client, signed in and pointed at the configured namespace and
- * database.
- *
- * The selection is made with `use` once connected, not in `connect`'s
- * options: over WebSocket the server defines the namespace and database a
- * `use` names, as 2.x's `use` did, while a selection given to `connect` must
- * already exist. A connect that fails or runs out of time has already released
- * what it opened, so there is nothing to close then.
- */
-async function connect(config: CliConfig): Promise<Client> {
-	const surreal = await open(config).catch((error: unknown) => {
-		// A refused sign-in is the server's answer, not a failure to connect.
-		if (error instanceof SurrealAuthenticationError) throw error;
-		if (error instanceof DOMException && error.name === "TimeoutError")
-			throw new Error(
-				`Could not reach ${config.url} within ${CONNECT_TIMEOUT_MS / 1000}s.`,
-				{ cause: error },
-			);
-		// The address goes in the message: the driver reports a refused
-		// connection without saying where it was trying to reach.
-		throw new Error(`Could not connect to ${config.url}: ${reasonOf(error)}`, {
-			cause: error,
-		});
-	});
-
-	try {
-		await surreal.use({
-			namespace: Namespace(config.namespace),
-			database: Database(config.database),
-		});
-	} catch (error) {
-		// An open socket keeps the process alive, so a failure that is
-		// reported but not closed would hang instead of exiting.
-		await surreal.close().catch(() => {});
-		throw error;
-	}
-
-	return surreal;
-}
-
-/** Load the schema and connect, running `body` with both. */
-async function withSchema<T>(
+/** Load the schema, then connect, running `body` with the definitions. */
+function withSchema<A, E>(
 	config: CliConfig,
-	body: (surreal: Client, definitions: Definition[]) => Promise<T>,
-): Promise<T> {
-	const definitions = await loadDefinitions(config.schema);
-	const surreal = await connect(config);
-
-	try {
-		return await body(surreal, definitions);
-	} finally {
-		await surreal.close();
-	}
+	body: (definitions: Definition[]) => Effect.Effect<A, E, Surreal>,
+): Effect.Effect<A, unknown> {
+	return readDefinitions(config.schema).pipe(
+		Effect.flatMap((definitions) =>
+			body(definitions).pipe(Effect.provide(connection(config))),
+		),
+	);
 }
 
-async function initCommand(): Promise<number> {
+function initCommand(): Effect.Effect<number, unknown> {
 	const files: [string, string][] = [
 		["schema.ts", SCHEMA_TEMPLATE],
 		["surqlize.config.ts", CONFIG_TEMPLATE],
 	];
 
-	for (const [name, contents] of files) {
-		if (existsSync(name)) {
-			warn(`${name} already exists — leaving it alone`);
-			continue;
+	return Effect.gen(function* () {
+		for (const [name, contents] of files) {
+			if (existsSync(name)) {
+				yield* say.warn(`${name} already exists — leaving it alone`);
+				continue;
+			}
+			yield* Effect.tryPromise({
+				try: () => writeFile(name, contents, "utf-8"),
+				catch: (error) => error,
+			});
+			yield* say.success(`Created ${name}`);
 		}
-		await writeFile(name, contents, "utf-8");
-		success(`Created ${name}`);
-	}
 
-	info("");
-	info(
-		`Next: edit ${style.bold("schema.ts")}, then run ${style.bold("surqlize plan")}`,
-	);
-	return 0;
+		yield* say.info("");
+		yield* say.info(
+			`Next: edit ${style.bold("schema.ts")}, then run ${style.bold("surqlize plan")}`,
+		);
+		return 0;
+	});
 }
 
-async function validateCommand(config: CliConfig): Promise<number> {
-	const definitions = await loadDefinitions(config.schema);
+function validateCommand(config: CliConfig): Effect.Effect<number, unknown> {
+	return Effect.gen(function* () {
+		const definitions = yield* readDefinitions(config.schema);
 
-	const tables = definitions.filter((d) => "tb" in d);
-	const entities = definitions.filter((d) => "kind" in d);
+		const tables = definitions.filter((d) => "tb" in d);
+		const entities = definitions.filter((d) => "kind" in d);
 
-	success(`${config.schema} is valid`);
-	info(`  Tables and edges: ${names(tables).join(", ") || "none"}`);
-	if (entities.length)
-		info(`  Other definitions: ${names(entities).join(", ")}`);
+		yield* say.success(`${config.schema} is valid`);
+		yield* say.info(
+			`  Tables and edges: ${names(tables).join(", ") || "none"}`,
+		);
+		if (entities.length)
+			yield* say.info(`  Other definitions: ${names(entities).join(", ")}`);
 
-	return 0;
+		return 0;
+	});
 }
 
 /**
@@ -338,162 +367,173 @@ async function validateCommand(config: CliConfig): Promise<number> {
  * Chiefly a way to check that `--env production` resolves to what you think it
  * does before running anything against it.
  */
-async function configCommand(
+function configCommand(
 	config: CliConfig,
 	environment: string | undefined,
-): Promise<number> {
-	if (environment) success(`Environment: ${environment}`);
+): Effect.Effect<number, unknown> {
+	return Effect.gen(function* () {
+		if (environment) yield* say.success(`Environment: ${environment}`);
 
-	for (const [key, value] of Object.entries(config)) {
-		// Never print a password, even one that came from a checked-in file.
-		info(`  ${key.padEnd(10)} ${key === "password" ? "********" : value}`);
-	}
+		for (const [key, value] of Object.entries(config)) {
+			// Never print a password, even one that came from a checked-in file.
+			yield* say.info(
+				`  ${key.padEnd(10)} ${key === "password" ? "********" : value}`,
+			);
+		}
 
-	const environments = await availableEnvironments();
-	info(
-		environments.length
-			? `\n  Environments: ${environments.join(", ")}`
-			: "\n  No environments defined",
-	);
+		const environments = yield* listEnvironments();
+		yield* say.info(
+			environments.length
+				? `\n  Environments: ${environments.join(", ")}`
+				: "\n  No environments defined",
+		);
 
-	return 0;
+		return 0;
+	});
 }
 
-async function planCommand(
+function planCommand(
 	config: CliConfig,
 	options: { removeMissing: boolean },
-): Promise<number> {
-	return withSchema(config, async (surreal, definitions) => {
-		const pending = await plan(surreal, definitions, options);
+): Effect.Effect<number, unknown> {
+	return withSchema(config, (definitions) =>
+		Effect.gen(function* () {
+			const pending = yield* Migrator.plan(definitions, options);
 
-		if (!pending.hasChanges) {
-			success("The database matches the schema — nothing to do");
+			if (!pending.hasChanges) {
+				yield* say.success("The database matches the schema — nothing to do");
+				return 0;
+			}
+
+			yield* say.info(style.bold(`${pending.changes.length} change(s):`));
+			for (const change of pending.changes) {
+				yield* say.info(`  ${style.dim(change.kind)} ${change.target}`);
+			}
+
+			yield* say.info("");
+			yield* say.info(style.bold("Statements:"));
+			yield* say.statements(pending.display);
+
 			return 0;
-		}
-
-		info(style.bold(`${pending.changes.length} change(s):`));
-		for (const change of pending.changes) {
-			info(`  ${style.dim(change.kind)} ${change.target}`);
-		}
-
-		info("");
-		info(style.bold("Statements:"));
-		printStatements(pending.display);
-
-		return 0;
-	});
+		}),
+	);
 }
 
-async function migrateCommand(
+function migrateCommand(
 	config: CliConfig,
 	options: { removeMissing: boolean; assumeYes: boolean },
-): Promise<number> {
-	return withSchema(config, async (surreal, definitions) => {
-		const pending = await plan(surreal, definitions, options);
+): Effect.Effect<number, unknown> {
+	return withSchema(config, (definitions) =>
+		Effect.gen(function* () {
+			const pending = yield* Migrator.plan(definitions, options);
 
-		if (!pending.hasChanges) {
-			success("The database matches the schema — nothing to do");
-			return 0;
-		}
-
-		info(style.bold("Statements to apply:"));
-		printStatements(pending.display);
-		info("");
-
-		// Dropping things is the only destructive path, so it is the only one
-		// that stops to ask.
-		if (options.removeMissing && !options.assumeYes) {
-			const destructive = pending.changes.filter((c) =>
-				c.kind.endsWith("remove"),
-			);
-
-			if (destructive.length && !(await confirm(destructive.length))) {
-				warn("Cancelled");
-				return 1;
+			if (!pending.hasChanges) {
+				yield* say.success("The database matches the schema — nothing to do");
+				return 0;
 			}
-		}
 
-		const result = await migrate(surreal, definitions, options);
-		success(`Applied ${result?.up.length ?? 0} statement(s)`);
-		return 0;
-	});
+			yield* say.info(style.bold("Statements to apply:"));
+			yield* say.statements(pending.display);
+			yield* say.info("");
+
+			// Dropping things is the only destructive path, so it is the only one
+			// that stops to ask.
+			if (options.removeMissing && !options.assumeYes) {
+				const destructive = pending.changes.filter((c) =>
+					c.kind.endsWith("remove"),
+				);
+
+				if (destructive.length && !(yield* confirm(destructive.length))) {
+					yield* say.warn("Cancelled");
+					return 1;
+				}
+			}
+
+			const result = yield* Migrator.migrate(definitions, options);
+			yield* say.success(`Applied ${result?.up.length ?? 0} statement(s)`);
+			return 0;
+		}),
+	);
 }
 
-async function statusCommand(config: CliConfig): Promise<number> {
-	const surreal = await connect(config);
-
-	try {
-		const history = await applied(surreal);
+function statusCommand(config: CliConfig): Effect.Effect<number, unknown> {
+	return Effect.gen(function* () {
+		const history = yield* Migrator.applied();
 
 		if (!history.length) {
-			info("No migrations have been applied");
+			yield* say.info("No migrations have been applied");
 			return 0;
 		}
 
-		info(style.bold(`${history.length} migration(s):`));
+		yield* say.info(style.bold(`${history.length} migration(s):`));
 		for (const migration of history) {
-			info(
+			yield* say.info(
 				`  ${style.dim(migration.appliedAt)}  ${migration.up.length} statement(s)  ${style.dim(migration.checksum)}`,
 			);
 		}
 
 		return 0;
-	} finally {
-		await surreal.close();
-	}
+	}).pipe(Effect.provide(connection(config)));
 }
 
-async function rollbackCommand(
+function rollbackCommand(
 	config: CliConfig,
 	options: { assumeYes: boolean },
-): Promise<number> {
-	const surreal = await connect(config);
-
-	try {
-		const history = await applied(surreal);
+): Effect.Effect<number, unknown> {
+	return Effect.gen(function* () {
+		const history = yield* Migrator.applied();
 		const last = history.at(-1);
 
 		if (!last) {
-			warn("No migrations to roll back");
+			yield* say.warn("No migrations to roll back");
 			return 0;
 		}
 
 		// Refused here rather than after the prompt: there is nothing to confirm
-		assertRollbackable(last);
+		yield* rollbackable(last);
 
-		info(style.bold("Statements to apply:"));
-		printStatements(last.down);
-		info("");
+		yield* say.info(style.bold("Statements to apply:"));
+		yield* say.statements(last.down);
+		yield* say.info("");
 
-		if (!options.assumeYes && !(await confirm(last.down.length))) {
-			warn("Cancelled");
+		if (!options.assumeYes && !(yield* confirm(last.down.length))) {
+			yield* say.warn("Cancelled");
 			return 1;
 		}
 
-		await rollback(surreal);
-		success("Rolled back");
+		yield* Migrator.rollback();
+		yield* say.success("Rolled back");
 		return 0;
-	} finally {
-		await surreal.close();
-	}
+	}).pipe(Effect.provide(connection(config)));
 }
 
 /** Ask before doing something that removes data. */
-async function confirm(count: number): Promise<boolean> {
-	if (!process.stdin.isTTY) {
-		fail("Refusing to continue without a terminal to confirm on. Pass --yes.");
-		return false;
-	}
+function confirm(count: number): Effect.Effect<boolean> {
+	return Effect.gen(function* () {
+		if (!process.stdin.isTTY) {
+			yield* say.fail(
+				"Refusing to continue without a terminal to confirm on. Pass --yes.",
+			);
+			return false;
+		}
 
-	process.stdout.write(
-		`${style.yellow("!")} ${count} statement(s) will remove things. Continue? [y/N] `,
-	);
+		yield* Effect.sync(() =>
+			process.stdout.write(
+				`${style.yellow("!")} ${count} statement(s) will remove things. Continue? [y/N] `,
+			),
+		);
 
-	const answer = await new Promise<string>((resolve) => {
-		process.stdin.once("data", (data) => resolve(data.toString().trim()));
+		const answer = yield* Effect.callback<string>((resume) => {
+			const listener = (data: Buffer) =>
+				resume(Effect.succeed(data.toString().trim()));
+			process.stdin.once("data", listener);
+			return Effect.sync(() => {
+				process.stdin.off("data", listener);
+			});
+		});
+
+		return /^y(es)?$/i.test(answer);
 	});
-
-	return /^y(es)?$/i.test(answer);
 }
 
 // Both templates open with a comment on purpose. `.ts` is claimed by both

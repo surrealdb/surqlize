@@ -235,10 +235,9 @@ An engine has no users, so the client signs in as no one and may do anything. It
 
 ### Connecting to a new namespace and database
 
-Two things about connecting with the 3.0 client, until the SDK changes them:
+About connecting with the 3.0 client:
 
 - **The namespace and database given to `connect` should already exist.** `connect` resolves either way, and when they do not, a query that reads or writes a table may be refused with `SurrealNotFoundError`, depending on the server.
-- **Give `connect` your credentials as `auth`.** A client that connects without them, and signs in afterwards, logs `a session was restored unauthenticated after a reconnect` on its first connection, though nothing reconnected.
 
 So on a server where they may not exist yet, connect with `auth` alone, then define the namespace and database and select them with `use()`:
 
@@ -1152,6 +1151,19 @@ user.safeParse(row, { mode: "row" });           // a whole stored record, id and
 ```
 
 `safeParse` never throws, and `parse` throws the same `ValidationError`. The `mode` option selects `"create"` (default), `"update"` or `"row"`, and the type of `data` follows it. On a table linked to a class, `"row"` mode returns an instance of the class, as selects do (the other modes return the data as given). The existing `table.validate(value)` type guard and the `t.*` types' `validate()` / `parse()` are unchanged.
+
+### As an Effect Schema
+
+Every `t.*` type is an Effect Schema underneath, and so is a table: its `effectSchema` is a Struct of its fields' Schemas. It is what decodes the rows a query returns, and its type side is what a write is checked against. Its type is the type surqlize infers for a row:
+
+```typescript
+import { Schema } from "effect";
+import { t } from "surqlize";
+
+const decodeUser = Schema.decodeUnknownSync(user.effectSchema);
+const isUser = Schema.is(user.effectSchema);
+const tags = t.array(t.string(), 10).effectSchema; // a Schema of string[]
+```
 
 ## Custom functions and API endpoints
 
@@ -3067,6 +3079,7 @@ bun run test:readme        # Type-check the TypeScript examples in this README
 bun run test:integration   # Integration tests (requires SurrealDB)
 bun run test:engine        # Integration tests on the embedded engine, no server
 bun run type-check         # TypeScript type checking
+bun run type-check:ts7     # The type tests and README blocks with TypeScript 7, against dist/
 bun run bench              # Query construction benchmarks
 
 # Lint and format

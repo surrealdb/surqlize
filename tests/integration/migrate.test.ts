@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Schema } from "effect";
 import { t, table } from "../../src";
+import { Migrator } from "../../src/migrate";
 import {
 	applied,
 	checksum,
@@ -266,5 +267,33 @@ describe("checksum", () => {
 
 	test("changes when the statements do", () => {
 		expect(checksum(["a", "b"])).not.toBe(checksum(["a", "c"]));
+	});
+});
+
+describe("The migrator's Effects on a connection", () => {
+	const db = withTestDb({ perTest: true });
+
+	test("migrate, plan, applied and rollback run over the Surreal service", async () => {
+		const user = table("user", { name: t.string() });
+
+		const recorded = await db().surreal.runEffect(Migrator.migrate([user]));
+		expect(recorded?.up.some((s) => s.startsWith("DEFINE TABLE user"))).toBe(
+			true,
+		);
+
+		const pending = await db().surreal.runEffect(Migrator.plan([user]));
+		expect(pending.hasChanges).toBe(false);
+
+		// The Promise API reads the history the Effect wrote, and the other way
+		expect(await applied(db().surreal)).toEqual(
+			await db().surreal.runEffect(Migrator.applied()),
+		);
+
+		const undone = await db().surreal.runEffect(Migrator.rollback());
+		expect(undone?.checksum).toBe(recorded?.checksum ?? "none");
+		expect(await db().surreal.runEffect(Migrator.applied())).toEqual([]);
+
+		const current = await db().surreal.runEffect(Migrator.introspect());
+		expect(current.tables.user).toBeUndefined();
 	});
 });

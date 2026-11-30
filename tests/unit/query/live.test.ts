@@ -1,16 +1,19 @@
 import { describe, expect, test } from "bun:test";
+import { Cause, Effect, Exit, Scope, Stream } from "effect";
 import {
+	type LiveHandle,
 	LiveQueryId,
 	RecordId,
+	Surreal,
 	SurrealLiveClosedError,
 	SurrealNotFoundError,
 	Table,
 } from "surrealdb";
-import type { LiveSubscription as SdkLiveSubscription } from "surrealdb/promise";
 import {
 	__display,
 	and,
 	displayContext,
+	type LiveRegistration,
 	LiveSubscription,
 	OrmError,
 	or,
@@ -257,31 +260,63 @@ describe("LIVE SELECT with a match or KNN predicate", () => {
 describe("LIVE SELECT registration", () => {
 	const user = table("user", { name: t.string() });
 
-	/** A session whose managed `live()` settles as given. */
+	/**
+	 * A session whose managed `live()` settles as given. The ORM runs the core
+	 * through the session's `runEffect`, so it runs the program with a `Surreal`
+	 * service whose `live` does that, and holds the query in the program's scope.
+	 */
 	function liveSession(outcome: () => Promise<unknown>) {
+		const surreal = {
+			live: () =>
+				Effect.flatMap(
+					Effect.tryPromise({ try: outcome, catch: (error) => error }),
+					(opened) => {
+						const { handle, scope } = opened as LiveRegistration;
+						return Effect.as(
+							Effect.addFinalizer(() => Scope.close(scope, Exit.void)),
+							handle,
+						);
+					},
+				),
+		} as unknown as Surreal["Service"];
 		return {
-			live: outcome,
+			live: () => Promise.reject(new Error("unused")),
 			withTransaction: () => Promise.reject(new Error("unused")),
+			runEffect: (program: Effect.Effect<unknown, unknown, Surreal>) =>
+				Effect.runPromise(
+					program.pipe(
+						Effect.provideService(Surreal, surreal),
+						Effect.catchCause((cause) => Effect.fail(Cause.squash(cause))),
+					),
+				),
 		} as unknown as SurrealConnection;
 	}
 
-	/** A subscription as the facade gives it, yielding `events` and then `end`. */
+	/** A registered query as the core gives it, yielding `events` and then `end`. */
 	function sdkSubscription(
 		events: unknown[],
 		end?: unknown,
 		kill: () => Promise<void> = () => Promise.resolve(),
-	) {
-		return {
-			id: async () => LiveQueryId("q1"),
-			ids: async function* () {
-				yield LiveQueryId("q1");
-			},
-			kill,
-			async *[Symbol.asyncIterator]() {
-				yield* events;
-				if (end !== undefined) throw end;
-			},
-		} as unknown as SdkLiveSubscription<unknown>;
+		stream?: Stream.Stream<never, unknown>,
+	): LiveRegistration {
+		const scope = Effect.runSync(Scope.make());
+		Effect.runSync(
+			Scope.addFinalizer(
+				scope,
+				Effect.promise(() => kill()),
+			),
+		);
+		const id = LiveQueryId("q1");
+		const handle = {
+			id: { current: Effect.succeed(id), changes: Stream.make(id) },
+			events:
+				stream ??
+				Stream.concat(
+					Stream.fromIterable(events),
+					end === undefined ? Stream.empty : Stream.fail(end),
+				),
+		} as unknown as LiveHandle<unknown, unknown>;
+		return { handle, scope };
 	}
 
 	const notFound = () =>
@@ -291,6 +326,40 @@ describe("LIVE SELECT registration", () => {
 			details: undefined,
 			statement: undefined,
 		});
+
+	test("registers through the core on the session's runEffect, and kill() closes its scope", async () => {
+		const steps: string[] = [];
+		const id = LiveQueryId("q1");
+		const surreal = {
+			live: () =>
+				Effect.acquireRelease(
+					Effect.sync(() => {
+						steps.push("registered");
+						return {
+							id: { current: Effect.succeed(id), changes: Stream.make(id) },
+							events: Stream.never,
+						};
+					}),
+					() => Effect.sync(() => steps.push("killed")),
+				),
+		} as unknown as Surreal["Service"];
+		// A session with no Promise `live`: only the core can register the query.
+		const session = {
+			withTransaction: () => Promise.reject(new Error("unused")),
+			runEffect: (program: Effect.Effect<unknown, unknown, Surreal>) =>
+				Effect.runPromise(
+					program.pipe(Effect.provideService(Surreal, surreal)),
+				),
+		} as unknown as SurrealConnection;
+
+		const sub = await orm(session, user).live("user");
+		expect(sub.id).toBe(id);
+		expect(steps).toEqual(["registered"]);
+
+		await sub.kill();
+		expect(steps).toEqual(["registered", "killed"]);
+		expect(sub.isAlive).toBe(false);
+	});
 
 	test("rejects with the server's error", async () => {
 		const error = notFound();
@@ -436,17 +505,16 @@ describe("LIVE SELECT registration", () => {
 		};
 		try {
 			let interrupt: (error: unknown) => void = () => {};
-			const inner = {
-				id: async () => LiveQueryId("q1"),
-				ids: async function* () {},
-				kill: async () => interrupt(new Error("The call was interrupted.")),
-				[Symbol.asyncIterator]: () => ({
-					next: () =>
-						new Promise((_, reject) => {
-							interrupt = reject;
-						}),
-				}),
-			} as unknown as SdkLiveSubscription<unknown>;
+			const inner = sdkSubscription(
+				[],
+				undefined,
+				async () => interrupt(new Error("The call was interrupted.")),
+				Stream.fromEffect(
+					Effect.callback<never, unknown>((resume) => {
+						interrupt = (error) => resume(Effect.fail(error));
+					}),
+				),
+			);
 			const sub = new LiveSubscription(
 				inner,
 				(value) => value,

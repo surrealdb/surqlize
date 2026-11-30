@@ -86,7 +86,7 @@ serverDescribe("a server's address, its users and its sign-in")(
 			);
 		});
 
-		test("the SDK: a client that signs in after connect reports a restore on its first connection", async () => {
+		test("the SDK: a client that signs in after connect reports no restore on its first connection", async () => {
 			let restored = -1;
 
 			const lines = await consoleDuring(async () => {
@@ -98,10 +98,11 @@ serverDescribe("a server's address, its users and its sign-in")(
 				restored = (await surreal.restored()).length;
 			});
 
-			expect(restored).toBe(1);
+			// The SDK's 3.0.0-alpha.3 no longer reports the first handshake as a restore.
+			expect(restored).toBe(0);
 			expect(
 				lines.filter((line) => line.includes(RESTORED_MESSAGE)).length,
-			).toBe(1);
+			).toBe(0);
 		});
 	},
 );

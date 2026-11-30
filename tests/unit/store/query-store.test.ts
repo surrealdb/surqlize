@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Effect, Stream } from "effect";
 import type { LiveMessage } from "../../../src";
 import {
 	type ConnectionSignal,
@@ -411,5 +412,65 @@ describe("QueryStore", () => {
 			await tick(30);
 			expect(data(store)).toEqual([{ id: "a", n: 3 }]);
 		});
+	});
+});
+
+describe("QueryStore over Effects", () => {
+	test("reads and watches through Effect sources, and its state is a stream of snapshots", async () => {
+		let rows: Row[] = [{ id: "a", n: 1 }];
+		let handler: ((m: LiveMessage<Row>) => void) | undefined;
+		let fetches = 0;
+		const store = new QueryStore<Row>(
+			{
+				mode: "direct",
+				idleMs: 5,
+				debounceMs: 1,
+				keyOf: (row) => row.id,
+				keyOfId: (id) => String(id),
+			},
+			{
+				fetch: Effect.sync(() => {
+					fetches++;
+					return rows.map((row) => ({ ...row }));
+				}),
+				live: (h) =>
+					Effect.sync(() => {
+						handler = h;
+						return () => {};
+					}),
+			},
+		);
+
+		const seen = await Effect.runPromise(
+			store.changes.pipe(
+				Stream.map((snapshot) =>
+					snapshot.status === "success"
+						? snapshot.data.map((row) => row.n)
+						: [],
+				),
+				Stream.tap((ns) =>
+					Effect.sync(() => {
+						if (ns.length === 1)
+							handler?.({
+								action: "CREATE",
+								recordId: "b",
+								value: { id: "b", n: 2 },
+							} as unknown as LiveMessage<Row>);
+					}),
+				),
+				Stream.takeUntil((ns) => ns.length === 2),
+				Stream.runCollect,
+			),
+		);
+		expect(Array.from(seen).at(-1)).toEqual([1, 2]);
+
+		rows = [{ id: "c", n: 3 }];
+		store.subscribe(() => {});
+		await Effect.runPromise(store.refetchEffect);
+		const snapshot = store.getSnapshot();
+		expect(snapshot.status === "success" && snapshot.data).toEqual([
+			{ id: "c", n: 3 },
+		]);
+		expect(fetches).toBeGreaterThanOrEqual(2);
 	});
 });

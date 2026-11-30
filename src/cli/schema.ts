@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
+import { Data, Effect } from "effect";
 import type { DefinableSchema } from "../schema/ddl/define";
 import type { DatabaseEntity } from "../schema/ddl/entities";
-import { importModule } from "./config";
+import { importFile, type ModuleImportError } from "./config";
 
 /** Anything a migration can act on. */
 export type Definition = DefinableSchema | DatabaseEntity;
@@ -21,23 +22,42 @@ export type Definition = DefinableSchema | DatabaseEntity;
  * @param path - Path to the schema module, relative to the working directory
  * @returns Every definition it exports
  */
-export async function loadDefinitions(path: string): Promise<Definition[]> {
-	const module = await importModule(resolve(process.cwd(), path));
-	const found: Definition[] = [];
-
-	for (const value of Object.values(module)) {
-		collect(value, found);
-	}
-
-	if (!found.length) {
-		throw new Error(
-			`${path} exports no table, edge or database definitions.\n` +
-				"Export them individually, or as a default-exported object.",
-		);
-	}
-
-	return found;
+export function loadDefinitions(path: string): Promise<Definition[]> {
+	return Effect.runPromise(readDefinitions(path));
 }
+
+/** Raised when a schema module exports nothing a migration can act on. */
+export class EmptySchemaError extends Data.TaggedError("EmptySchemaError")<{
+	readonly message: string;
+	/** The schema module's path, as it was given. */
+	readonly path: string;
+}> {}
+
+/** {@link loadDefinitions}, as an Effect. */
+export const readDefinitions = (
+	path: string,
+): Effect.Effect<Definition[], ModuleImportError | EmptySchemaError> =>
+	Effect.gen(function* () {
+		const module = yield* importFile(resolve(process.cwd(), path));
+		const found: Definition[] = [];
+
+		for (const value of Object.values(module)) {
+			collect(value, found);
+		}
+
+		if (!found.length) {
+			return yield* Effect.fail(
+				new EmptySchemaError({
+					message:
+						`${path} exports no table, edge or database definitions.\n` +
+						"Export them individually, or as a default-exported object.",
+					path,
+				}),
+			);
+		}
+
+		return found;
+	});
 
 /** Add `value` to `into` if it is a definition, looking inside plain objects. */
 function collect(value: unknown, into: Definition[]): void {

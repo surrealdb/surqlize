@@ -69,6 +69,11 @@ jobs:
       - name: Build and validate bundled type declarations
         run: bun run build
 
+      # The type tests and README examples again, with TypeScript 7, against
+      # the built package as a project that installs surqlize sees it.
+      - name: Run TypeScript 7 type check
+        run: bun run type-check:ts7
+
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest

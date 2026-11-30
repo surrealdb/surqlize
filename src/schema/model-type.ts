@@ -1,4 +1,6 @@
-import { type AbstractType, ObjectType } from "../types";
+import { Schema, SchemaGetter } from "effect";
+import { type AbstractType, ObjectType, structOf } from "../types";
+import { guard } from "../types/effect-schema";
 import type { ModelClass } from "../utils/model";
 
 /**
@@ -21,9 +23,40 @@ export class ModelType<
 		super(fields);
 	}
 
-	/** Parse a row, then hydrate it into an instance of the linked class. */
-	parse(value: unknown): this["infer"] {
-		const row = super.parse(value);
-		return Object.assign(Object.create(this.model.prototype), row);
+	override get effectSchema(): Schema.Codec<
+		ObjectType<Fd>["infer"] & I,
+		unknown
+	> {
+		return super.effectSchema as unknown as Schema.Codec<
+			ObjectType<Fd>["infer"] & I,
+			unknown
+		>;
+	}
+
+	/** Decode a row into an instance of the linked class. */
+	override parse(value: unknown): this["infer"] {
+		return super.parse(value) as this["infer"];
+	}
+
+	/**
+	 * The row's Struct, decoded and then hydrated into an instance of the
+	 * linked class. A written value is checked as a row: it need not be an
+	 * instance.
+	 */
+	override buildSchema(): Schema.Top {
+		const row = structOf(this.schema);
+		const isRow = Schema.is(row);
+		const prototype = this.model.prototype;
+		return row.pipe(
+			Schema.decodeTo(
+				guard(this, (value): value is object => isRow(value)),
+				{
+					decode: SchemaGetter.transform((value: unknown) =>
+						Object.assign(Object.create(prototype), value),
+					),
+					encode: SchemaGetter.transform((value: object): unknown => value),
+				},
+			),
+		);
 	}
 }

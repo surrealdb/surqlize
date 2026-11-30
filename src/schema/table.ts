@@ -1,3 +1,4 @@
+import type { Schema } from "effect";
 import { escapeIdent } from "surrealdb";
 import { OrmError } from "../error";
 import type { CreateInput, WriteData } from "../query/modification-methods";
@@ -249,6 +250,19 @@ export class TableSchema<
 				: t.object(this.fields)) as unknown as GetSchemaType<Tb, Fd, I>;
 		}
 		return this._schemaCache;
+	}
+
+	/**
+	 * This table as an Effect Schema: a Struct of its fields' Schemas, each
+	 * given by its value type. Decoding a row gives what a select returns (an
+	 * instance of the linked class, for a table linked to one); its type side
+	 * is what {@link validate} checks.
+	 */
+	get effectSchema(): Schema.Codec<GetInferType<Tb, Fd, I>, unknown> {
+		return this.schema.effectSchema as unknown as Schema.Codec<
+			GetInferType<Tb, Fd, I>,
+			unknown
+		>;
 	}
 
 	/** Type-guard that checks whether a value matches this table's schema. */

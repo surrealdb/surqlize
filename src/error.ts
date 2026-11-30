@@ -6,11 +6,15 @@ export type OrmErrorTag =
 	| "QueryDecodeError";
 
 /**
- * The base of Surqlize's own errors. Each is tagged, so that in
- * `surqlize/effect` it is handled with `Effect.catchTag` as the SDK's are.
+ * The base of Surqlize's own errors. Each is tagged with a literal `_tag`, so
+ * that in `surqlize/effect` it is handled with `Effect.catchTag` as the SDK's
+ * are, and an error channel that names one does not take another. A plain
+ * `OrmError` is tagged `"OrmError"`; each subclass names its own tag, and is
+ * still an `instanceof OrmError`.
  */
-export class OrmError extends Error {
-	readonly _tag: OrmErrorTag = "OrmError";
+export class OrmError<Tag extends OrmErrorTag = "OrmError"> extends Error {
+	// Every subclass sets its own literal tag by a field of its own.
+	readonly _tag: Tag = "OrmError" as Tag;
 }
 
 /** One failed check found while validating data against a schema. */
@@ -30,7 +34,7 @@ export type ValidationIssue = {
  * {@link TypeParseError}, which stops at the first mismatch, it carries every
  * failing field in {@link ValidationError.issues}.
  */
-export class ValidationError extends OrmError {
+export class ValidationError extends OrmError<"ValidationError"> {
 	override readonly _tag = "ValidationError" as const;
 
 	constructor(
@@ -56,7 +60,7 @@ export class ValidationError extends OrmError {
  * server answers `Cannot execute ... statement using value: {  }`. The original
  * rejection is kept as `cause`.
  */
-export class DuplicateSurrealError extends OrmError {
+export class DuplicateSurrealError extends OrmError<"DuplicateSurrealError"> {
 	/** Its tag, as a statement's `classify` gives it to the SDK. */
 	override readonly _tag = "DuplicateSurrealError" as const;
 
@@ -74,7 +78,12 @@ export class DuplicateSurrealError extends OrmError {
 	}
 }
 
+/**
+ * Thrown when a value does not match the type a schema expects of it, at the
+ * first mismatch. Its tag is `"TypeParseError"`.
+ */
 export class TypeParseError extends Error {
+	readonly _tag = "TypeParseError" as const;
 	public readonly name: string;
 	public readonly expected: string | [string, string, ...string[]];
 	public readonly found: unknown;

@@ -11,13 +11,13 @@ import {
 	type WorkableContext,
 } from "../utils";
 import { type Actionable, actionable } from "../utils/actionable";
+import { executeQuery } from "./core";
+import { runFacade } from "./facade";
 import {
 	addSignal,
 	mergeRequest,
 	type RequestOptions,
 	type RetryValue,
-	sendWith,
-	withSdkDiagnosis,
 } from "./request";
 import { type QueryStatement, queryStatement } from "./statement";
 import { parseWritten } from "./write-result";
@@ -273,18 +273,24 @@ export abstract class Query<
 		});
 	}
 
-	/** Execute the query against SurrealDB and return the parsed result. */
-	async execute() {
-		this.assertInput();
-		const ctx = displayContext();
-		const query = this[__display](ctx);
+	/**
+	 * How this query is sent: the options of `.signal()`, `.requestTimeout()`
+	 * and `.retry()`.
+	 */
+	get requestOptions(): RequestOptions {
+		return this._request;
+	}
+
+	/**
+	 * Execute the query against SurrealDB and return the parsed result: the
+	 * core's Effect of it, run on the ORM's client or session.
+	 */
+	execute(): Promise<this["type"]> {
 		const { surreal, request } = this[__ctx].orm;
-		const [result] = await withSdkDiagnosis(surreal, () =>
-			sendWith(mergeRequest(request, this._request), (call) =>
-				surreal.query(query, { bindings: ctx.variables, ...call }),
-			),
+		const options = mergeRequest(request, this._request);
+		return runFacade(surreal, options, (port) =>
+			executeQuery(this, port, options),
 		);
-		return this.parseResult(result);
 	}
 
 	/**

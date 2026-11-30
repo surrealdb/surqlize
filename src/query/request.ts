@@ -313,46 +313,6 @@ export function retryOptions(
 	return { ...RETRY_DEFAULTS, ...value };
 }
 
-function wait(milliseconds: number, signal: AbortSignal | undefined) {
-	return new Promise<void>((resolve, reject) => {
-		if (signal?.aborted) return reject(signal.reason);
-		const timer = setTimeout(() => {
-			signal?.removeEventListener("abort", onAbort);
-			resolve();
-		}, milliseconds);
-		const onAbort = () => {
-			clearTimeout(timer);
-			reject(signal?.reason);
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-	});
-}
-
-/**
- * Run `send` with the SDK's call options for `options`, and send it again
- * with backoff while it fails in a way `options.retry` says is retryable.
- */
-export async function sendWith<T>(
-	options: RequestOptions,
-	send: (call: CallOptions) => PromiseLike<T>,
-): Promise<T> {
-	const call = callOptions(options);
-	const retry = retryOptions(options.retry);
-	let delay = retry?.retryDelay ?? 0;
-	for (let attempt = 0; ; attempt++) {
-		try {
-			return await send(call);
-		} catch (failure) {
-			const error = timedOut(call, failure);
-			if (!retry || attempt >= retry.attempts || !retry.retryable(error)) {
-				throw error;
-			}
-			await wait(delay, call.signal);
-			delay = Math.min(delay * retry.retryDelayMultiplier, retry.retryDelayMax);
-		}
-	}
-}
-
 /**
  * The failure of a call that ran out of the limit `requestTimeout()` gave it,
  * as the `TimeoutError` Surqlize gives up with: a `DOMException` of that name,
@@ -361,7 +321,7 @@ export async function sendWith<T>(
  * Any other failure comes back as it was, and so does a timeout of the
  * connection's own limit, which `requestTimeout()` did not set.
  */
-function timedOut(call: CallOptions, failure: unknown): unknown {
+export function timedOut(call: CallOptions, failure: unknown): unknown {
 	const limit = call.requestTimeout;
 	if (
 		!(failure instanceof SurrealTimeoutError) ||
@@ -436,14 +396,20 @@ export function duplicateInstall(
 	return undefined;
 }
 
-/** Await `run`, translating a duplicate-install failure with {@link diagnoseSdkError}. */
-export async function withSdkDiagnosis<T>(
+/**
+ * The Promise of `run`, translating a duplicate-install failure with
+ * {@link diagnoseSdkError}.
+ */
+export function withSdkDiagnosis<T>(
 	connection: SurrealHandle,
 	run: () => PromiseLike<T>,
 ): Promise<T> {
-	try {
-		return await run();
-	} catch (error) {
+	const fail = (error: unknown): never => {
 		throw diagnoseSdkError(connection, error);
+	};
+	try {
+		return Promise.resolve(run()).then(undefined, fail);
+	} catch (error) {
+		return Promise.reject(diagnoseSdkError(connection, error));
 	}
 }

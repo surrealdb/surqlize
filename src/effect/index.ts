@@ -23,28 +23,36 @@
  *
  * @module
  */
-import { Effect, Layer, Queue, type Scope, Stream } from "effect";
+import { Effect, Layer, type Scope, Stream } from "effect";
 import {
+	BoundQuery,
 	type CallFailure,
 	type Capability,
 	type LiveEvent,
-	LiveQueryId,
 	type Queryable,
 	Surreal,
-	SurrealDecodeError,
+	type SurrealDecodeError,
 	type SurrealLiveClosedError,
 	type Transaction,
 	type TransactionBody,
 	type TransactionFailure,
-	type TransactionHandle,
 	type TransactionOptions,
-	Uuid,
 } from "surrealdb";
 import { SurrealClient } from "surrealdb/promise";
 import { OrmError, ValidationError } from "../error";
-import { decoderOf, type Query } from "../query/abstract";
-import { BatchQuery, type BatchResult } from "../query/batch";
-import type { LiveQuery } from "../query/live";
+import type { BatchResult } from "../query/batch";
+import {
+	type AnyQuery,
+	build,
+	executeBatch,
+	executeQuery,
+	executeTransaction,
+	type OrmFailure,
+	onSurreal,
+	type PlainOrmError,
+	type TransactionRegion,
+} from "../query/core";
+import { type LiveQuery, registerLive } from "../query/live";
 import type { AnyConnection } from "../query/request";
 import {
 	type AnyTable,
@@ -62,9 +70,7 @@ import {
 	type StoreSnapshot,
 } from "../store";
 
-/** Any query Surqlize builds, whatever its ORM and type. */
-// biome-ignore lint/suspicious/noExplicitAny: a query of any context and type
-export type AnyQuery = Query<any, any>;
+export type { AnyQuery, OrmFailure, PlainOrmError, TransactionRegion };
 
 /** Any live query Surqlize builds, whatever its ORM, table and type. */
 // biome-ignore lint/suspicious/noExplicitAny: a live query of any ORM and table
@@ -75,20 +81,6 @@ export type LiveValue<Q extends AnyLiveQuery> =
 	Q extends LiveQuery<infer _O, infer _C, infer _T, infer _E, infer V>
 		? V
 		: never;
-
-/**
- * An {@link OrmError} that is of no more particular kind: its `_tag` is
- * `"OrmError"`. Typed apart from its subclasses, so that a union of it and a
- * `ValidationError` keeps both, and `Effect.catchTag` tells them apart.
- */
-export type PlainOrmError = OrmError & { readonly _tag: "OrmError" };
-
-/**
- * Surqlize's own failures, tagged: `ValidationError` when the data a query
- * writes does not fit its table and validation is on, and `OrmError` when a
- * query cannot be built or run as asked.
- */
-export type OrmFailure = ValidationError | PlainOrmError;
 
 /**
  * What a query, a batch or a query of a transaction fails with: the SDK's
@@ -103,50 +95,6 @@ export type QueryFailure = CallFailure | SurrealDecodeError | OrmFailure;
  * connection is lost.
  */
 export type LiveFailure = QueryFailure | SurrealLiveClosedError;
-
-const isPlainOrmError = (error: unknown): error is PlainOrmError =>
-	error instanceof OrmError && error._tag === "OrmError";
-
-/** A new {@link PlainOrmError}. */
-const plainOrmError = (message: string, cause?: unknown): PlainOrmError =>
-	Object.assign(
-		new OrmError(message, cause === undefined ? undefined : { cause }),
-		{ _tag: "OrmError" as const },
-	);
-
-/**
- * Surqlize's own failure for what building a query threw: the error itself
- * when it is a `ValidationError` or a plain `OrmError`, and an `OrmError`
- * that holds it as its `cause` otherwise.
- */
-const ormFailure = (error: unknown): OrmFailure =>
-	error instanceof ValidationError || isPlainOrmError(error)
-		? error
-		: plainOrmError(
-				error instanceof Error ? error.message : String(error),
-				error,
-			);
-
-/** Run what building a query does, failing with Surqlize's own error. */
-const build = <A>(make: () => A): Effect.Effect<A, OrmFailure> =>
-	Effect.try({ try: make, catch: ormFailure });
-
-/**
- * Send `query` through `queryable`, a session or a transaction's handle, and
- * decode its one answer by the query's type.
- */
-const executeOn = <Q extends AnyQuery, R>(
-	queryable: Queryable<R>,
-	query: Q,
-): Effect.Effect<Q["type"], QueryFailure, R> =>
-	Effect.flatMap(
-		build(() => query.prepare()),
-		(prepared) =>
-			Effect.map(
-				queryable.query(prepared, { decoder: prepared.decoder }),
-				([value]): Q["type"] => value,
-			),
-	);
 
 /**
  * The connection of the ORM's builders. A query of `surqlize/effect` is sent
@@ -172,20 +120,9 @@ const detached: AnyConnection = (() => {
 		liveOf: refuse("liveOf"),
 		transaction: refuse("transaction"),
 		withTransaction: refuse("withTransaction"),
+		runEffect: refuse("runEffect"),
 	};
 })();
-
-/**
- * The bound of a transaction's region in the SDK: a body's need for its own
- * transaction is `Transaction` of it, which `withTransaction` meets. The SDK
- * does not export it; its `TransactionBody` names it.
- */
-export type TransactionRegion =
-	TransactionBody<never, never, never> extends (
-		tx: TransactionHandle<infer Region>,
-	) => unknown
-		? Region
-		: never;
 
 /**
  * The ORM of `surqlize/effect`. Its builders are the Promise API's
@@ -265,9 +202,16 @@ export class EffectOrm<T extends AnyTable[] = AnyTable[]> {
 		query: Q,
 		on?: Queryable<R>,
 	): Effect.Effect<Q["type"], QueryFailure, R | Surreal> {
+		const request = query.requestOptions;
 		return on === undefined
-			? Surreal.use((db) => executeOn(db, query))
-			: executeOn(on, query);
+			? onSurreal((port) => executeQuery(query, port, request))
+			: executeQuery(
+					query,
+					{
+						query: (text, bindings) => on.query(new BoundQuery(text, bindings)),
+					},
+					request,
+				);
 	}
 
 	/**
@@ -277,24 +221,10 @@ export class EffectOrm<T extends AnyTable[] = AnyTable[]> {
 	batch<Q extends AnyQuery[]>(
 		...queries: Q
 	): Effect.Effect<BatchResult<Q>, QueryFailure, Surreal> {
-		return Effect.gen(function* () {
-			const plan = yield* build(() =>
-				new BatchQuery(detached, queries).prepare(),
-			);
-			const query = plan.query;
-			const results: readonly unknown[] =
-				query === undefined
-					? []
-					: yield* Surreal.use((db) => db.transaction([query]));
-			const decoded = yield* Effect.forEach(results, (value, statement) =>
-				Effect.try({
-					try: () => plan.parse(statement, value),
-					catch: (cause) => new SurrealDecodeError({ statement, cause }),
-				}),
-			);
-			// The tuple `BatchResult<Q>` names: one answer per query, in order.
-			return decoded as BatchResult<Q>;
-		});
+		// The tuple `BatchResult<Q>` names: one answer per query, in order.
+		return onSurreal((port) =>
+			executeBatch(queries, port, {}),
+		) as Effect.Effect<BatchResult<Q>, QueryFailure, Surreal>;
 	}
 
 	/**
@@ -320,7 +250,7 @@ export class EffectOrm<T extends AnyTable[] = AnyTable[]> {
 		| Capability.Transactions
 		| Surreal
 	> {
-		return Surreal.use((db) => db.withTransaction(body, options));
+		return executeTransaction(body, options);
 	}
 
 	/**
@@ -343,29 +273,11 @@ export class EffectOrm<T extends AnyTable[] = AnyTable[]> {
 	> {
 		return Stream.unwrap(
 			Effect.gen(function* () {
-				const db = yield* Surreal;
 				const plan = yield* build(() => query.plan());
-				const decoder = decoderOf(
+				const live = yield* registerLive(
+					plan,
 					(raw): LiveValue<Q> => query.decodeValue(raw),
 				);
-				if (plan.managed !== undefined) {
-					const live = yield* db.live(plan.managed.resource, {
-						...plan.managed.fields,
-						decoder,
-					});
-					return live.events;
-				}
-				const [uuid] = yield* db.query(plan.query);
-				if (!(uuid instanceof Uuid)) {
-					return yield* Effect.fail(
-						plainOrmError(
-							`LIVE SELECT answered ${typeof uuid}, not the id of a live query`,
-						),
-					);
-				}
-				const live = yield* db.liveOf(LiveQueryId(uuid.toString()), {
-					decoder,
-				});
 				return live.events;
 			}),
 		);
@@ -391,20 +303,7 @@ export class EffectOrm<T extends AnyTable[] = AnyTable[]> {
  */
 export const storeChanges = <T>(
 	query: QueryStore<T>,
-): Stream.Stream<StoreSnapshot<T>> =>
-	Stream.callback<StoreSnapshot<T>>((queue) =>
-		Effect.acquireRelease(
-			Effect.sync(() => {
-				const publish = () => {
-					Queue.offerUnsafe(queue, query.getSnapshot());
-				};
-				const unsubscribe = query.subscribe(publish);
-				publish();
-				return unsubscribe;
-			}),
-			(unsubscribe) => Effect.sync(unsubscribe),
-		),
-	);
+): Stream.Stream<StoreSnapshot<T>> => query.changes;
 
 /** What a store needs of the client: live queries, and interactive transactions for its writes. */
 export type StoreCapability = Capability.Live | Capability.Transactions;
@@ -442,10 +341,10 @@ export const makeStore = <T extends AnyTable[]>(
 			return { store: createStore(promised, options), client };
 		}),
 		({ store, client }) =>
-			Effect.promise(async () => {
-				store.dispose();
-				await client.close();
-			}),
+			Effect.andThen(
+				Effect.sync(() => store.dispose()),
+				Effect.promise(() => client.close()),
+			),
 	).pipe(Effect.map(({ store }) => store));
 
 /**

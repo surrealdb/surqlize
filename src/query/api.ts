@@ -1,4 +1,8 @@
-import { SurrealUnsuccessfulApiError } from "surrealdb";
+import { Effect } from "effect";
+import {
+	type SurrealDecodeError,
+	SurrealUnsuccessfulApiError,
+} from "surrealdb";
 import type {
 	ApiEndpointSchema,
 	ApiMethodDef,
@@ -7,11 +11,9 @@ import type {
 } from "../schema/api";
 import type { AbstractType } from "../types";
 import { checkValue, throwIfInvalid } from "../validation.ts";
-import {
-	callOptions,
-	type RequestOptions,
-	type SurrealHandle,
-} from "./request.ts";
+import { decode, invokeApi } from "./core.ts";
+import { runFacade } from "./facade.ts";
+import type { RequestOptions, SurrealHandle } from "./request.ts";
 
 // ---------------------------------------------------------------------------
 // Type-level helpers
@@ -129,41 +131,56 @@ export class ApiClient<E extends ApiEndpointSchema[] = ApiEndpointSchema[]> {
 		return body;
 	}
 
-	private async invoke<T>(
+	/**
+	 * Invoke the endpoint: the core's Effect of it, run on the ORM's client or
+	 * session. The request body is checked first when validation is on.
+	 */
+	private invoke<T>(
 		path: string,
 		method: HttpMethod,
 		body?: unknown,
 	): Promise<ApiResponse<T>> {
-		const request = this.getMethodDef(path, method)?.request;
-		if (this.validate && request) {
+		const check = (): void => {
+			const request = this.getMethodDef(path, method)?.request;
+			if (!this.validate || !request) return;
 			throwIfInvalid(
 				checkValue(request, body),
 				undefined,
 				`request body for ${method.toUpperCase()} ${path}`,
 			);
-		}
-		const response = await this.surreal.api().invoke(path, {
-			...callOptions(this.request),
-			method,
-			...(body !== undefined ? { body } : {}),
-		});
-		// The declared response is the success type, so a failure body is left
-		// raw, in the error, instead of being parsed against it.
-		if (!response.ok || !isSuccess(response.status)) {
-			throw new SurrealUnsuccessfulApiError({
-				path,
-				method,
-				status: response.status,
-				headers: response.headers,
-				body: response.body,
-			});
-		}
-		return {
-			status: response.status,
-			headers: { ...response.headers },
-			// Parsed against the declared response type when there is one.
-			body: this.parseBody(response.body, path, method) as T | undefined,
 		};
+		return runFacade(this.surreal, this.request, (port) =>
+			Effect.flatMap(
+				invokeApi(path, method, body, check, port, {}),
+				(
+					response,
+				): Effect.Effect<
+					ApiResponse<T>,
+					SurrealUnsuccessfulApiError | SurrealDecodeError
+				> =>
+					// The declared response is the success type, so a failure body is
+					// left raw, in the error, instead of being parsed against it.
+					!response.ok || !isSuccess(response.status)
+						? Effect.fail(
+								new SurrealUnsuccessfulApiError({
+									path,
+									method,
+									status: response.status,
+									headers: response.headers,
+									body: response.body,
+								}),
+							)
+						: Effect.map(
+								// Parsed against the declared response type when there is one.
+								decode(0, () => this.parseBody(response.body, path, method)),
+								(parsed): ApiResponse<T> => ({
+									status: response.status,
+									headers: { ...response.headers },
+									body: parsed as T | undefined,
+								}),
+							),
+			),
+		);
 	}
 
 	// -------------------------------------------------------------------

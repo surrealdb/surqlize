@@ -15,19 +15,24 @@ import { OrmError } from "../error";
 import type { Query } from "../query/abstract";
 import { ApiClient } from "../query/api";
 import { BatchQuery } from "../query/batch";
+import {
+	type AnyStatement,
+	executeStatement,
+	executeText,
+	runFunction,
+} from "../query/core";
 import { CreateQuery } from "../query/create";
 import { DeleteQuery } from "../query/delete";
+import { runFacade, runTransaction } from "../query/facade";
 import { InsertQuery } from "../query/insert";
 import { LiveQuery } from "../query/live";
 import { type RelateEndpoint, RelateQuery } from "../query/relate";
 import {
 	type AnyConnection,
 	addSignal,
-	callOptions,
 	type RequestOptions,
 	type SurrealConnection,
 	type SurrealHandle,
-	sendWith,
 	sessionOf,
 } from "../query/request";
 import { SelectQuery } from "../query/select";
@@ -208,7 +213,11 @@ function typeFromValue(value: unknown): AbstractType {
  */
 export class Orm<
 	T extends AnyTable[] = AnyTable[],
-	C extends SurrealHandle = SurrealHandle,
+	// `out`: the connection is only read, as `surreal`. Declaring it spares the
+	// checker from measuring the variance of `C` through every query type an
+	// ORM builds, which TypeScript 7 reports as infinitely circular (TS5114)
+	// on an awaited query.
+	out C extends SurrealHandle = SurrealHandle,
 > {
 	/**
 	 * Whether queries check the data they write against the table schema before
@@ -283,9 +292,7 @@ export class Orm<
 	 * await db.defineComputed();
 	 * ```
 	 */
-	async defineComputed(
-		...tables: (keyof this["tables"] & string)[]
-	): Promise<void> {
+	defineComputed(...tables: (keyof this["tables"] & string)[]): Promise<void> {
 		const names = tables.length > 0 ? tables : Object.keys(this.tables);
 		const statements = names.flatMap((name) => {
 			const schema = (this.tables as Record<string, AnyTable>)[name];
@@ -293,10 +300,10 @@ export class Orm<
 				? schema.computedStatements(this)
 				: [];
 		});
-		if (statements.length === 0) return;
-		await this.surreal.query(
-			`${statements.join(";\n")};`,
-			callOptions(this.request),
+		if (statements.length === 0) return Promise.resolve();
+		const text = `${statements.join(";\n")};`;
+		return runFacade(this.surreal, this.request, (port) =>
+			executeText(text, port, {}),
 		);
 	}
 
@@ -610,24 +617,29 @@ export class Orm<
 	 * const result = await db.run(greet, ["world"]); // typed as string
 	 * ```
 	 */
-	async run<P extends AbstractType[], R extends AbstractType>(
+	run<P extends AbstractType[], R extends AbstractType>(
 		fn: FunctionCallable<P, R>,
 		args?: InferParams<P>,
 	): Promise<R["infer"]> {
 		const schema = fn.schema;
-		if (this.validation) {
+		const check = (): void => {
+			if (!this.validation) return;
 			throwIfInvalid(
 				checkArgs(schema.params, args ?? []),
 				undefined,
 				`arguments for fn::${schema.name}`,
 			);
-		}
-		const result = await this.surreal.run(
-			`fn::${schema.name}`,
-			args as unknown[] | undefined,
-			callOptions(this.request),
+		};
+		return runFacade(this.surreal, this.request, (port) =>
+			runFunction(
+				schema.name,
+				args as unknown[] | undefined,
+				schema.returns,
+				check,
+				port,
+				{},
+			),
 		);
-		return schema.returns.parse(result);
 	}
 
 	/**
@@ -660,8 +672,8 @@ export class Orm<
 		>,
 		...args: NoInfer<Args>
 	): Promise<A> {
-		return sendWith(this.request, (call) =>
-			this.surreal.execute(statement, args, call),
+		return runFacade(this.surreal, this.request, (port) =>
+			executeStatement(statement as AnyStatement<A>, args, port, {}),
 		);
 	}
 
@@ -756,92 +768,24 @@ export class Orm<
 	transaction(): Promise<Transaction<T>>;
 
 	// Method
-	async transaction<R>(
+	transaction<R>(
 		cb?: (tx: Transaction<T>) => Promise<R>,
 	): Promise<Transaction<T> | R> {
 		// Dynamic import to avoid circular dependency
 		// (Transaction extends Orm)
-		const { Transaction: Tx } = await import("../query/transaction");
-		const session = sessionOf(this.surreal, "transaction()");
-		const options = { validate: this.validation, request: this.request };
-
-		if (cb) {
-			return session.withTransaction(
-				(handle) =>
-					cb(
-						new Tx<T>(
-							handle,
-							{
-								commit: () => Promise.reject(callbackEnds("commit")),
-								cancel: () => Promise.reject(callbackEnds("cancel")),
-							},
-							this.tables,
-							this.lookup,
-							options,
-						),
-					),
-				callOptions(this.request),
-			);
-		}
-
-		// The manual form: the SDK commits when the body resolves and cancels when
-		// it rejects, so the body holds the transaction open until `commit()` or
-		// `cancel()` settles it, and they wait for the SDK's answer.
-		let end!: (commit: boolean) => void;
-		const ended = new Promise<boolean>((resolve) => {
-			end = resolve;
-		});
-		const cancelled = new CancelledTransaction();
-		let opened!: (tx: Transaction<T>) => void;
-		const ready = new Promise<Transaction<T>>((resolve) => {
-			opened = resolve;
-		});
-		const outcome = Promise.resolve(
-			session.withTransaction(async (handle) => {
-				opened(
-					new Tx<T>(
-						handle,
-						{
-							commit: () => {
-								end(true);
-								return outcome;
-							},
-							cancel: () => {
-								end(false);
-								return outcome.catch((error: unknown) => {
-									if (error !== cancelled) throw error;
-								});
-							},
-						},
-						this.tables,
-						this.lookup,
-						options,
-					),
-				);
-				if (!(await ended)) throw cancelled;
-			}, callOptions(this.request)),
+		return import("../query/transaction").then(({ Transaction: Tx }) =>
+			runTransaction<Transaction<T>, R>(
+				sessionOf(this.surreal, "transaction()"),
+				this.request,
+				(handle, control) =>
+					new Tx<T>(handle, control, this.tables, this.lookup, {
+						validate: this.validation,
+						request: this.request,
+					}),
+				cb,
+			),
 		);
-		return Promise.race([
-			ready,
-			outcome.then(() => {
-				throw new OrmError("The transaction ended before it began");
-			}),
-		]);
 	}
-}
-
-/** What the body of a manual transaction rejects with, so that the SDK cancels it. */
-class CancelledTransaction extends Error {
-	constructor() {
-		super("The transaction was cancelled");
-	}
-}
-
-/** A callback transaction ends with its callback: it has no commit or cancel. */
-function callbackEnds(what: "commit" | "cancel"): OrmError {
-	return new OrmError(
-		`${what}() cannot be called in the callback form of transaction(): the transaction commits when the callback resolves and is cancelled when it rejects.`,
-	);
 }
 
 /**

@@ -21,6 +21,7 @@ surqlize 1.0 depends on `surrealdb` 3.0, which is not on npm. `package.json` nam
 | --- | --- |
 | `bun install` | Install dependencies; its `prepare` step builds `dist/`, as it does when a project installs surqlize from git |
 | `bun run type-check` | TypeScript check |
+| `bun run type-check:ts7` | The type tests and README examples with TypeScript 7, against the built package: run `bun run build` first |
 | `bun run test:unit` | Unit tests, no server |
 | `bun run test:integration` | Integration tests against a SurrealDB server at `SURREAL_URL` (default `ws://localhost:8000`, user and password `root`) |
 | `bun run qc` / `bun run qa` | Biome check / fix |

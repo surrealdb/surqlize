@@ -221,15 +221,29 @@ function parseRow(type: AbstractType, value: unknown): unknown {
 	if (!(type instanceof ObjectType) || typeof value !== "object") {
 		return type.parse(value);
 	}
-	const source = value as Record<string, unknown>;
-	const result: Record<string, unknown> = { ...source };
-	const schema = type.schema as Record<string, AbstractType>;
-	for (const key in schema) {
-		if (source[key] !== undefined) {
-			result[key] = schema[key]!.parse(source[key]);
+	return writtenRow(type).parse(value);
+}
+
+const writtenRows = new WeakMap<ObjectType, ObjectType>();
+
+/**
+ * The row a write returned, as a type: each field may be missing, and is
+ * decoded by its own type's Schema when it is there.
+ */
+function writtenRow(type: ObjectType): ObjectType {
+	let row = writtenRows.get(type);
+	if (!row) {
+		const fields: Record<string, AbstractType> = {};
+		for (const [key, field] of Object.entries(
+			type.schema as Record<string, AbstractType>,
+		)) {
+			fields[key] = new OptionType(field);
 		}
+		row =
+			type instanceof ModelType
+				? new ModelType(fields, type.model)
+				: new ObjectType(fields);
+		writtenRows.set(type, row);
 	}
-	return type instanceof ModelType
-		? Object.assign(Object.create(type.model.prototype), result)
-		: result;
+	return row;
 }

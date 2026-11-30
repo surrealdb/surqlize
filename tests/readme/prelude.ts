@@ -9,6 +9,7 @@
  * with a different type from the one here declares its own table.
  */
 import { Effect, Layer, Redacted } from "effect";
+import { edge, orm, t, table } from "surqlize";
 import {
 	Auth,
 	Database,
@@ -19,7 +20,6 @@ import {
 } from "surrealdb";
 import { SurrealClient } from "surrealdb/promise";
 import * as TestTransport from "surrealdb/testing";
-import { edge, orm, t, table } from "../../src";
 
 /**
  * A client over the SDK's scripted transport, so that the README harness

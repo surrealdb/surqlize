@@ -1,17 +1,16 @@
-import { BoundQuery } from "surrealdb";
+import type { Effect } from "effect";
+import type { BoundQuery } from "surrealdb";
 import type { DisplayContext } from "../utils/display.ts";
 import { displayContext } from "../utils/display.ts";
 import { __display } from "../utils/workable.ts";
 import type { Query } from "./abstract.ts";
+import { batchText, executeBatch, planBatch } from "./core.ts";
+import { runFacade } from "./facade.ts";
 import {
 	addSignal,
-	callOptions,
 	type RequestOptions,
 	type RetryValue,
 	type SurrealHandle,
-	sendWith,
-	sessionOf,
-	withSdkDiagnosis,
 } from "./request.ts";
 
 /**
@@ -39,17 +38,8 @@ export class BatchQuery<Q extends Query<any, any>[]> {
 		private readonly options: RequestOptions = {},
 	) {}
 
-	/** Render each query as a single statement sharing one variable store. */
-	private statements(inp: DisplayContext): string[] {
-		return this.queries.map((q) => {
-			const sql = q[__display](inp);
-			// Strip outer parentheses that queries add for subquery usage
-			return sql.startsWith("(") && sql.endsWith(")") ? sql.slice(1, -1) : sql;
-		});
-	}
-
 	[__display](inp: DisplayContext): string {
-		return `BEGIN TRANSACTION; ${this.statements(inp).join("; ")}; COMMIT TRANSACTION;`;
+		return batchText(this.queries, inp);
 	}
 
 	toString(): string {
@@ -113,36 +103,25 @@ export class BatchQuery<Q extends Query<any, any>[]> {
 		readonly parse: (index: number, value: unknown) => unknown;
 		readonly size: number;
 	} {
-		for (const q of this.queries) q.assertInput();
-		const ctx = displayContext();
-		const statements = this.statements(ctx);
-		return {
-			query:
-				statements.length === 0
-					? undefined
-					: new BoundQuery(statements.join("; "), ctx.variables),
-			parse: (index, value) => this.queries[index]!.parseResult(value),
-			size: statements.length,
-		};
+		return planBatch(this.queries);
 	}
 
-	async execute(): Promise<BatchResult<Q>> {
-		const { query, parse } = this.prepare();
-		const connection = sessionOf(this.surreal, "batch()");
-		// The SDK wraps the statements in BEGIN/COMMIT itself and resolves to one
-		// result per statement — and each query here is exactly one statement. An
-		// empty batch sends nothing, but an aborted signal still rejects it, as it
-		// would a batch that had something to send.
-		if (query === undefined) callOptions(this.options).signal?.throwIfAborted();
-		const results =
-			query === undefined
-				? []
-				: await withSdkDiagnosis(connection, () =>
-						sendWith(this.options, (call) =>
-							connection.transaction([query], call),
-						),
-					);
-		return results.map((result, i) => parse(i, result)) as BatchResult<Q>;
+	/**
+	 * Send the batch and return the answer of each query: the core's Effect of
+	 * it, run on the ORM's client or session. The SDK wraps the statements in
+	 * BEGIN/COMMIT itself and answers once per statement, and each query here
+	 * is exactly one statement. An empty batch sends nothing.
+	 */
+	execute(): Promise<BatchResult<Q>> {
+		return runFacade(
+			this.surreal,
+			this.options,
+			(port) =>
+				executeBatch(this.queries, port, this.options) as Effect.Effect<
+					BatchResult<Q>,
+					unknown
+				>,
+		);
 	}
 
 	// biome-ignore lint/suspicious/noThenProperty: intentional for Promise-like behavior

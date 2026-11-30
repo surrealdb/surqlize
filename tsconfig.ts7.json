@@ -1,0 +1,21 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"types": ["bun"],
+		"noUnusedLocals": false,
+		"noUnusedParameters": false,
+		"paths": {
+			"surqlize": ["./dist/index.d.ts"],
+			"surqlize/effect": ["./dist/effect/index.d.ts"]
+		}
+	},
+	"include": [
+		"tests/unit/types/array-methods.test.ts",
+		"tests/unit/types/await-query.test.ts",
+		"tests/unit/types/delete-return.test.ts",
+		"tests/unit/types/query-shape.test.ts",
+		"tests/unit/types/relate-return.test.ts",
+		"tests/readme/.generated/*.ts"
+	],
+	"exclude": []
+}

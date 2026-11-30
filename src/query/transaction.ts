@@ -15,8 +15,8 @@ import type { SurrealTransactionHandle } from "./request.ts";
  * rejects, so these settle the body that holds the transaction open.
  */
 export type TransactionControl = {
-	readonly commit: () => Promise<void>;
-	readonly cancel: () => Promise<void>;
+	readonly commit: () => Promise<unknown>;
+	readonly cancel: () => Promise<unknown>;
 };
 
 /**
@@ -94,14 +94,14 @@ export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
 	/**
 	 * Commit this transaction to the datastore, applying all changes.
 	 */
-	async commit(): Promise<void> {
-		await this._control.commit();
+	commit(): Promise<void> {
+		return this._control.commit().then(() => undefined);
 	}
 
 	/**
 	 * Cancel this transaction, discarding all changes.
 	 */
-	async cancel(): Promise<void> {
-		await this._control.cancel();
+	cancel(): Promise<void> {
+		return this._control.cancel().then(() => undefined);
 	}
 }

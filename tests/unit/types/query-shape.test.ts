@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { math, orm, t, table } from "../../../src";
+import { math, orm, t, table } from "surqlize";
 import { testClient } from "../client";
 
 const client = await testClient();

@@ -1,6 +1,6 @@
 {
 	"name": "surqlize",
-	"version": "1.0.0-alpha.1",
+	"version": "1.0.0-alpha.2",
 	"description": "A type-safe TypeScript ORM for SurrealDB",
 	"type": "module",
 	"repository": {
@@ -64,7 +64,7 @@
 	"license": "Apache-2.0",
 	"devDependencies": {
 		"@biomejs/biome": "^2.3.15",
-		"@surrealdb/node": "github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b",
+		"@surrealdb/node": "github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-fb4b7f7b8f24",
 		"@surrealdb/node-native": "4.0.1",
 		"@types/bun": "latest",
 		"@types/react": "^19.0.0",
@@ -75,16 +75,18 @@
 		"react-dom": "^19.0.0",
 		"react-test-renderer": "^19.0.0",
 		"solid-js": "^1.8.0",
-		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2",
+		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.3",
 		"svelte": "^5.0.0",
 		"tsup": "^8.5.1",
+		"typescript": "~5.7.3",
+		"typescript-native": "npm:typescript@7.1.0-beta",
 		"vue": "^3.3.0"
 	},
 	"peerDependencies": {
 		"effect": "^4.1.7",
 		"react": "^18.0.0 || ^19.0.0",
 		"solid-js": "^1.8.0",
-		"surrealdb": "^3.0.0-alpha.2",
+		"surrealdb": "^3.0.0-alpha.3",
 		"typescript": "^5.0.0 || ^6.0.0 || ^7.0.0 || 7.1.0-beta",
 		"vue": "^3.3.0"
 	},
@@ -109,6 +111,7 @@
 		"test:engine": "SURQLIZE_TARGET=engine bun test tests/integration/",
 		"test:readme": "bun test tests/readme/",
 		"type-check": "tsc --noEmit",
+		"type-check:ts7": "bun scripts/type-check-ts7.ts",
 		"bench": "bun benchmarks/bench.ts",
 		"qc": "biome check .",
 		"qa": "biome check . --write",
@@ -121,6 +124,6 @@
 		"surqlize": "./dist/cli.js"
 	},
 	"overrides": {
-		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2"
+		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.3"
 	}
 }

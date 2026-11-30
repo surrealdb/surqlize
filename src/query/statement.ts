@@ -16,7 +16,7 @@ import { duplicateInstall } from "./request";
  * query's result type. What surqlize threw while parsing it, such as a
  * {@link TypeParseError}, is its `cause`.
  */
-export class QueryDecodeError extends OrmError {
+export class QueryDecodeError extends OrmError<"QueryDecodeError"> {
 	override readonly _tag = "QueryDecodeError" as const;
 
 	constructor(message: string, options?: { cause?: unknown }) {

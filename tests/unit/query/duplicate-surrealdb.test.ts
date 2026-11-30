@@ -25,6 +25,7 @@ function foreignSurreal(error: Error) {
 		withTransaction: () => Promise.reject(error),
 		live: () => Promise.reject(error),
 		liveOf: () => Promise.reject(error),
+		runEffect: () => Promise.reject(error),
 	} as unknown as SurrealConnection;
 }
 

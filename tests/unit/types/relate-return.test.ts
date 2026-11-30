@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { __display, displayContext, edge, orm, t, table } from "surqlize";
 import { RecordId } from "surrealdb";
-import { __display, displayContext, edge, orm, t, table } from "../../../src";
 import { testClient } from "../client";
 
 const client = await testClient();

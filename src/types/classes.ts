@@ -1,3 +1,4 @@
+import { Schema } from "effect";
 import {
 	Decimal,
 	Duration,
@@ -7,9 +8,16 @@ import {
 	RecordId,
 	Uuid,
 } from "surrealdb";
-import { TypeParseError } from "../error";
 import type { FieldPermissions } from "../schema/ddl/permissions";
 import type { FieldDdl, FieldDefault, OnDeleteAction } from "./ddl";
+import {
+	converting,
+	decode,
+	guard,
+	isOf,
+	owned,
+	schemaOf,
+} from "./effect-schema";
 
 /** Matches strings usable as a bare SurrealQL identifier in an idiom path. */
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -59,7 +67,28 @@ export abstract class AbstractType<T = unknown> {
 
 	infer = undefined as unknown as T;
 	accept = undefined as unknown as T;
-	abstract validate(value: unknown): value is T;
+
+	/**
+	 * This type as an Effect Schema. Decoding a value the database returned
+	 * gives a `T`, converted where the type converts (a `DateTime` to a `Date`,
+	 * say); its type side is what a written value is checked against.
+	 */
+	get effectSchema(): Schema.Codec<T, unknown> {
+		return schemaOf(this) as unknown as Schema.Codec<T, unknown>;
+	}
+
+	/**
+	 * Build this type's Effect Schema. Called once per type, through
+	 * {@link effectSchema}; not meant to be called directly.
+	 *
+	 * @internal
+	 */
+	abstract buildSchema(): Schema.Top;
+
+	/** Whether `value` already is a value of this type: what a write is checked against. */
+	validate(value: unknown): value is T {
+		return isOf(this, value);
+	}
 
 	/** The default applied on create when the field is absent. See {@link default}. */
 
@@ -94,14 +123,14 @@ export abstract class AbstractType<T = unknown> {
 	readonly ddl: Readonly<FieldDdl> = {};
 
 	/**
-	 * Validate and return `value`, or throw if it does not match this type.
+	 * Decode `value` by this type's {@link effectSchema}, or throw if it does
+	 * not match this type.
 	 *
-	 * @throws {TypeParseError} If `value` fails validation.
+	 * @throws {TypeParseError} Naming the innermost type that failed and the
+	 *   value it was given.
 	 */
 	parse(value: unknown): T {
-		if (!this.validate(value))
-			throw new TypeParseError(this.name, this.expected, value);
-		return value as T;
+		return decode(this, value) as T;
 	}
 
 	get(prop: string | number): [AbstractType, string] {
@@ -275,8 +304,8 @@ export class LiteralType<
 		return this._value;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		return value === this.value;
+	buildSchema(): Schema.Top {
+		return Schema.Literal(this.value);
 	}
 }
 
@@ -284,8 +313,8 @@ export class StringType extends AbstractType<string> {
 	name = "string" as const;
 	expected = "string";
 
-	validate(value: unknown): value is this["infer"] {
-		return typeof value === "string";
+	buildSchema(): Schema.Top {
+		return Schema.String;
 	}
 }
 
@@ -293,8 +322,8 @@ export class NumberType extends AbstractType<number> {
 	name = "number" as const;
 	expected = "number";
 
-	validate(value: unknown): value is this["infer"] {
-		return typeof value === "number";
+	buildSchema(): Schema.Top {
+		return Schema.Number;
 	}
 }
 
@@ -306,22 +335,20 @@ export class BigIntType extends AbstractType<bigint> {
 	name = "bigint" as const;
 	expected = "bigint";
 
-	validate(value: unknown): value is this["infer"] {
-		return typeof value === "bigint";
-	}
-
 	/**
-	 * Return `value` as a `bigint`. A safe integer the SDK decoded as a `number`
-	 * (a small value, such as a date near the epoch) is converted, so the result
-	 * always has the declared type.
-	 *
-	 * @throws {TypeParseError} If `value` is neither a `bigint` nor a safe integer.
+	 * A `bigint`. A safe integer the SDK decoded as a `number` (a small value,
+	 * such as a date near the epoch) decodes to a `bigint`, so the result always
+	 * has the declared type.
 	 */
-	parse(value: unknown): this["infer"] {
-		if (typeof value === "number" && Number.isSafeInteger(value)) {
-			return BigInt(value);
-		}
-		return super.parse(value);
+	buildSchema(): Schema.Top {
+		return converting(
+			this,
+			(value) =>
+				typeof value === "bigint" ||
+				(typeof value === "number" && Number.isSafeInteger(value)),
+			(value): value is bigint => typeof value === "bigint",
+			(value) => (typeof value === "number" ? BigInt(value) : value) as bigint,
+		);
 	}
 }
 
@@ -329,8 +356,8 @@ export class BoolType extends AbstractType<boolean> {
 	name = "bool" as const;
 	expected = "boolean";
 
-	validate(value: unknown): value is this["infer"] {
-		return typeof value === "boolean";
+	buildSchema(): Schema.Top {
+		return Schema.Boolean;
 	}
 }
 
@@ -338,8 +365,8 @@ export class NullType extends AbstractType<null> {
 	name = "null" as const;
 	expected = "null";
 
-	validate(value: unknown): value is this["infer"] {
-		return value === null;
+	buildSchema(): Schema.Top {
+		return Schema.Null;
 	}
 }
 
@@ -347,8 +374,8 @@ export class NoneType extends AbstractType<undefined> {
 	name = "none" as const;
 	expected = "undefined";
 
-	validate(value: unknown): value is this["infer"] {
-		return value === undefined;
+	buildSchema(): Schema.Top {
+		return Schema.Undefined;
 	}
 }
 
@@ -356,47 +383,22 @@ export class NeverType extends AbstractType<never> {
 	name = "never" as const;
 	expected = "never";
 
-	validate(_: unknown): _ is never {
-		// biome-ignore lint/complexity/noArguments: No other way to do this check
-		return arguments.length === 0;
+	buildSchema(): Schema.Top {
+		return Schema.Never;
 	}
 }
 
 export class DateType extends AbstractType<Date> {
 	name = "date" as const;
 	expected = "Date";
-	validate(value: unknown): value is this["infer"] {
-		// Accept both JavaScript Date and SurrealDB DateTime objects
-		if (value instanceof Date) return true;
-		// Check if it's a DateTime object from SurrealDB v2
-		if (
-			value &&
-			typeof value === "object" &&
-			"toDate" in value &&
-			typeof (value as Record<string, unknown>).toDate === "function"
-		) {
-			return true;
-		}
-		return false;
-	}
-
 	/**
-	 * Parse a value into a `Date`, converting SurrealDB `DateTime` objects.
-	 *
-	 * @throws {TypeParseError} If `value` is not a `Date` or `DateTime`.
+	 * A `Date`, or a SurrealDB `DateTime`, which a write may carry as it is and
+	 * which decodes to a `Date`.
 	 */
-	parse(value: unknown): this["infer"] {
-		if (value instanceof Date) return value;
-		// Convert DateTime to Date if needed
-		if (
-			value &&
-			typeof value === "object" &&
-			"toDate" in value &&
-			typeof (value as Record<string, unknown>).toDate === "function"
-		) {
-			return (value as { toDate: () => Date }).toDate();
-		}
-		throw new TypeParseError(this.name, this.expected, value);
+	buildSchema(): Schema.Top {
+		return converting(this, isDateLike, isDateLike, (value) =>
+			value instanceof Date ? value : (value as { toDate(): Date }).toDate(),
+		);
 	}
 }
 
@@ -404,18 +406,8 @@ export class DurationType extends AbstractType<Duration> {
 	name = "duration" as const;
 	expected = "Duration";
 
-	validate(value: unknown): value is this["infer"] {
-		return value instanceof Duration;
-	}
-
-	/**
-	 * Return an existing SurrealDB `Duration` instance.
-	 *
-	 * @throws {TypeParseError} If `value` is not a `Duration`.
-	 */
-	parse(value: unknown): this["infer"] {
-		if (value instanceof Duration) return value;
-		throw new TypeParseError(this.name, this.expected, value);
+	buildSchema(): Schema.Top {
+		return Schema.instanceOf(Duration);
 	}
 }
 
@@ -423,8 +415,8 @@ export class PointType extends AbstractType<GeometryPoint> {
 	name = "point" as const;
 	expected = "GeometryPoint";
 
-	validate(value: unknown): value is this["infer"] {
-		return value instanceof GeometryPoint;
+	buildSchema(): Schema.Top {
+		return Schema.instanceOf(GeometryPoint);
 	}
 }
 
@@ -432,8 +424,8 @@ export class UuidType extends AbstractType<Uuid> {
 	name = "uuid" as const;
 	expected = "Uuid";
 
-	validate(value: unknown): value is this["infer"] {
-		return value instanceof Uuid;
+	buildSchema(): Schema.Top {
+		return Schema.instanceOf(Uuid);
 	}
 }
 
@@ -453,20 +445,13 @@ export class OptionType<T extends AbstractType> extends AbstractType<
 		return this._schema;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		return value === undefined || this.schema.validate(value);
-	}
-
 	/**
-	 * Parse `value` against the inner schema, returning `undefined` when the
-	 * value is absent. Delegates to the inner type so conversions (e.g. dates)
-	 * are applied.
-	 *
-	 * @throws {TypeParseError} If `value` is defined but fails the inner schema.
+	 * `undefined`, or a value of the inner type, decoded by it so its
+	 * conversions (e.g. dates) apply. A defined value that fails fails as the
+	 * inner type.
 	 */
-	parse(value: unknown): this["infer"] {
-		if (value === undefined) return undefined;
-		return this.schema.parse(value);
+	buildSchema(): Schema.Top {
+		return Schema.Union([Schema.Undefined, schemaOf(this.schema)]);
 	}
 }
 
@@ -488,13 +473,14 @@ export class RecordType<
 		return this._tb;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		if (!(value instanceof RecordId)) return false;
-		if (this._tb === undefined) return true;
-		const table = String(value.table);
-		return Array.isArray(this._tb)
-			? this._tb.some((t) => t === table)
-			: this._tb === table;
+	buildSchema(): Schema.Top {
+		const tb = this._tb;
+		return guard(this, (value): value is RecordId => {
+			if (!(value instanceof RecordId)) return false;
+			if (tb === undefined) return true;
+			const table = String(value.table);
+			return Array.isArray(tb) ? tb.some((t) => t === table) : tb === table;
+		});
 	}
 }
 
@@ -522,11 +508,15 @@ export class GraphType<Tb extends string = string> extends AbstractType<
 		return this._tb;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		if (!Array.isArray(value)) return false;
-		if (this._tb === "*") return value.every((v) => v instanceof RecordId);
-		return value.every(
-			(v) => v instanceof RecordId && String(v.table) === this._tb,
+	buildSchema(): Schema.Top {
+		const tb = this._tb;
+		return Schema.Array(
+			guard(
+				this,
+				(value): value is RecordId =>
+					value instanceof RecordId &&
+					(tb === "*" || String(value.table) === tb),
+			),
 		);
 	}
 }
@@ -557,31 +547,13 @@ export class ObjectType<
 		return this._schema;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		if (typeof value !== "object" || value === null) return false;
-		for (const key in this.schema) {
-			if (!this.schema[key]!.validate((value as this["infer"])[key]))
-				return false;
-		}
-		return true;
-	}
-
 	/**
-	 * Validate every field of `value` against the object schema, returning a new
-	 * object whose schema fields hold the parsed (and possibly converted) values.
-	 *
-	 * @throws {TypeParseError} If `value` is not an object or a field fails validation.
+	 * A Struct of the fields, each decoded by its type. A field whose type admits
+	 * `undefined` may be left out. Keys outside the schema are kept as they
+	 * are.
 	 */
-	parse(value: unknown): this["infer"] {
-		if (typeof value !== "object" || value === null)
-			throw new TypeParseError(this.name, this.expected, value);
-		const source = value as Record<string, unknown>;
-		const result: Record<string, unknown> = { ...source };
-		for (const key in this.schema) {
-			result[key] = this.schema[key]!.parse(source[key]);
-		}
-
-		return result as this["infer"];
+	buildSchema(): Schema.Top {
+		return structOf(this.schema);
 	}
 
 	get(prop: string | number): [AbstractType, string] {
@@ -642,40 +614,32 @@ export class ArrayType<
 		return this._max === undefined || length <= this._max;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		if (!Array.isArray(value)) return false;
-		if (!this.withinBound(value.length)) return false;
-
-		const schema = this.schema;
-		if (Array.isArray(schema)) {
-			return (
-				schema.length === value.length &&
-				schema.every((item, i) => item.validate(value[i]))
-			);
-		}
-
-		return value.every((item) => schema.validate(item));
-	}
-
 	/**
-	 * Validate every element of `value` against the array or tuple schema,
-	 * returning a new array of the parsed (and possibly converted) elements.
-	 *
-	 * @throws {TypeParseError} If `value` is not an array, has the wrong length
-	 *   (tuple), exceeds the declared maximum, or an element fails validation.
+	 * An array of the element type, or a tuple of exactly the given types, with
+	 * no more elements than the declared maximum.
 	 */
-	parse(value: unknown): this["infer"] {
-		if (!Array.isArray(value))
-			throw new TypeParseError(this.name, this.expected, value);
-		if (!this.withinBound(value.length))
-			throw new TypeParseError(this.name, this.expected, value);
+	buildSchema(): Schema.Top {
 		const schema = this.schema;
-		if (Array.isArray(schema)) {
-			if (schema.length !== value.length)
-				throw new TypeParseError(this.name, this.expected, value);
-			return schema.map((item, i) => item.parse(value[i])) as this["infer"];
-		}
-		return value.map((item) => schema.parse(item)) as this["infer"];
+		const length = Array.isArray(schema) ? schema.length : undefined;
+		const fits = (value: readonly unknown[]) =>
+			this.withinBound(value.length) &&
+			(length === undefined || value.length === length);
+		const elements = Array.isArray(schema)
+			? Schema.Tuple(schema.map(schemaOf))
+			: Schema.Array(schemaOf(schema));
+		return guard(
+			this,
+			(value): value is unknown[] => Array.isArray(value) && fits(value),
+		).pipe(
+			Schema.decodeTo(
+				owned(
+					this,
+					(elements as Schema.Codec<readonly unknown[]>).check(
+						Schema.makeFilter(fits),
+					),
+				),
+			),
+		);
 	}
 
 	get(prop: number): [AbstractType, string] {
@@ -722,24 +686,19 @@ export class UnionType<T extends AbstractType[]> extends AbstractType<
 		return this._schema;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		for (const schema of this.schema) {
-			if (schema.validate(value)) return true;
-		}
-		return false;
-	}
-
 	/**
-	 * Parse `value` against the first matching member, delegating so that member
-	 * conversions (e.g. dates) are applied.
-	 *
-	 * @throws {TypeParseError} If `value` matches none of the members.
+	 * A value of the first member it already is a value of, decoded by that
+	 * member so its conversions (e.g. dates) apply. A value of none of them
+	 * fails as the union.
 	 */
-	parse(value: unknown): this["infer"] {
-		for (const schema of this.schema) {
-			if (schema.validate(value)) return schema.parse(value) as this["infer"];
-		}
-		throw new TypeParseError(this.name, this.expected, value);
+	buildSchema(): Schema.Top {
+		return Schema.Union(
+			this.schema.map((member) =>
+				guard(this, (value): value is unknown => member.validate(value)).pipe(
+					Schema.decodeTo(schemaOf(member)),
+				),
+			),
+		);
 	}
 }
 
@@ -755,8 +714,8 @@ export class UnionType<T extends AbstractType[]> extends AbstractType<
 
 /** A whole number. Narrower than {@link NumberType}: rejects fractional values. */
 export class IntType extends NumberType {
-	validate(value: unknown): value is this["infer"] {
-		return typeof value === "number" && Number.isInteger(value);
+	buildSchema(): Schema.Top {
+		return Schema.Number.check(Schema.isInt());
 	}
 }
 
@@ -776,8 +735,8 @@ export class DecimalType extends AbstractType<Decimal | number> {
 	name = "number" as const;
 	expected = "Decimal | number";
 
-	validate(value: unknown): value is this["infer"] {
-		return value instanceof Decimal || typeof value === "number";
+	buildSchema(): Schema.Top {
+		return Schema.Union([Schema.instanceOf(Decimal), Schema.Number]);
 	}
 }
 
@@ -792,14 +751,17 @@ export class BytesType extends AbstractType<Uint8Array> {
 	name = "bytes" as const;
 	expected = "Uint8Array";
 
-	validate(value: unknown): value is this["infer"] {
-		return value instanceof Uint8Array;
-	}
-
-	/** Returns a `Uint8Array` over the bytes, without copying an `ArrayBuffer`. */
-	parse(value: unknown): this["infer"] {
-		if (value instanceof ArrayBuffer) return new Uint8Array(value);
-		return super.parse(value);
+	/** Decodes an `ArrayBuffer` to a `Uint8Array` over its bytes, without copying. */
+	buildSchema(): Schema.Top {
+		return converting(
+			this,
+			(value) => value instanceof Uint8Array || value instanceof ArrayBuffer,
+			(value): value is Uint8Array => value instanceof Uint8Array,
+			(value) =>
+				value instanceof ArrayBuffer
+					? new Uint8Array(value)
+					: (value as Uint8Array),
+		);
 	}
 }
 
@@ -831,8 +793,8 @@ export class GeometryType<
 		return this._kind;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		return value instanceof Geometry;
+	buildSchema(): Schema.Top {
+		return Schema.instanceOf(Geometry);
 	}
 }
 
@@ -846,8 +808,8 @@ export class RangeType extends AbstractType<Range<unknown, unknown>> {
 	name = "range" as const;
 	expected = "Range";
 
-	validate(value: unknown): value is this["infer"] {
-		return value instanceof Range;
+	buildSchema(): Schema.Top {
+		return Schema.instanceOf(Range);
 	}
 }
 
@@ -856,8 +818,8 @@ export class AnyType extends AbstractType<unknown> {
 	name = "any" as const;
 	expected = "any";
 
-	validate(_value: unknown): _value is this["infer"] {
-		return true;
+	buildSchema(): Schema.Top {
+		return Schema.Unknown;
 	}
 }
 
@@ -895,28 +857,53 @@ export class SetType<
 		return this._max;
 	}
 
-	validate(value: unknown): value is this["infer"] {
-		if (!(value instanceof Set)) return false;
-		if (this._max !== undefined && value.size > this._max) return false;
-		for (const member of value)
-			if (!this._schema.validate(member)) return false;
-		return true;
-	}
-
 	/**
-	 * Parse every member of `value` against the element type, returning a new
-	 * `Set` of the parsed members.
-	 *
-	 * @throws {TypeParseError} If `value` is not a `Set`, exceeds the declared
-	 *   maximum, or a member fails validation.
+	 * A `Set` of the element type, of no more members than the declared
+	 * maximum. Decoding gives a new `Set` of the decoded members.
 	 */
-	parse(value: unknown): this["infer"] {
-		if (!(value instanceof Set))
-			throw new TypeParseError(this.name, this.expected, value);
-		if (this._max !== undefined && value.size > this._max)
-			throw new TypeParseError(this.name, this.expected, value);
-		const parsed = new Set<unknown>();
-		for (const member of value) parsed.add(this._schema.parse(member));
-		return parsed as this["infer"];
+	buildSchema(): Schema.Top {
+		const max = this._max;
+		const fits = (value: ReadonlySet<unknown>) =>
+			max === undefined || value.size <= max;
+		return guard(
+			this,
+			(value): value is Set<unknown> => value instanceof Set && fits(value),
+		).pipe(
+			Schema.decodeTo(
+				owned(
+					this,
+					(
+						Schema.ReadonlySet(schemaOf(this._schema)) as Schema.Codec<
+							ReadonlySet<unknown>
+						>
+					).check(Schema.makeFilter(fits)),
+				),
+			),
+		);
 	}
+}
+
+/** A `Date`, or an object that converts to one, as the SDK's `DateTime` does. */
+function isDateLike(value: unknown): value is Date {
+	if (value instanceof Date) return true;
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"toDate" in value &&
+		typeof (value as { toDate: unknown }).toDate === "function"
+	);
+}
+
+/** The fields given as a Struct, which keeps keys outside them. */
+export function structOf(fields: Record<string, AbstractType>): Schema.Top {
+	const struct: Record<string, Schema.Top> = {};
+	for (const [key, type] of Object.entries(fields)) {
+		const schema = schemaOf(type);
+		struct[key] = isOf(type, undefined)
+			? (Schema.optionalKey(schema as Schema.Codec<unknown>) as Schema.Top)
+			: schema;
+	}
+	return Schema.StructWithRest(Schema.Struct(struct as Schema.Struct.Fields), [
+		Schema.Record(Schema.String, Schema.Unknown),
+	]);
 }

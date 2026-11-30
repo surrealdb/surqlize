@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { Data, Effect } from "effect";
 
 /** Where to connect and which schema file describes it. */
 export interface CliConfig {
@@ -37,6 +38,8 @@ export interface ConfigFile extends Partial<CliConfig> {
 
 /** Raised when `--env` names an environment the config file does not define. */
 export class UnknownEnvironmentError extends Error {
+	readonly _tag = "UnknownEnvironmentError" as const;
+
 	constructor(
 		readonly requested: string,
 		readonly available: string[],
@@ -64,6 +67,13 @@ const DEFAULTS = {
 	password: "root",
 } satisfies CliConfig;
 
+/** Raised when a config or schema module cannot be imported. */
+export class ModuleImportError extends Data.TaggedError("ModuleImportError")<{
+	readonly message: string;
+	/** The module's path. */
+	readonly path: string;
+}> {}
+
 /**
  * Build the effective configuration.
  *
@@ -78,53 +88,73 @@ const DEFAULTS = {
  * @param environment - Name from `--env`, selecting a block within the file
  * @throws {UnknownEnvironmentError} If `environment` is not defined in the file
  */
-export async function loadConfig(
+export function loadConfig(
 	overrides: Partial<CliConfig> = {},
 	cwd = process.cwd(),
 	environment?: string,
 ): Promise<CliConfig> {
-	const file = await loadConfigFile(cwd);
-	const { environments, ...base } = file;
-
-	if (environment && !environments?.[environment]) {
-		throw new UnknownEnvironmentError(
-			environment,
-			Object.keys(environments ?? {}),
-		);
-	}
-
-	return {
-		...DEFAULTS,
-		...definedOnly(base),
-		...definedOnly(environment ? (environments?.[environment] ?? {}) : {}),
-		...fromEnvironment(),
-		...definedOnly(overrides),
-	};
+	return Effect.runPromise(resolveConfig(overrides, cwd, environment));
 }
+
+/** {@link loadConfig}, as an Effect. */
+export const resolveConfig = (
+	overrides: Partial<CliConfig> = {},
+	cwd = process.cwd(),
+	environment?: string,
+): Effect.Effect<CliConfig, UnknownEnvironmentError | ModuleImportError> =>
+	Effect.gen(function* () {
+		const file = yield* readConfigFile(cwd);
+		const { environments, ...base } = file;
+
+		if (environment && !environments?.[environment]) {
+			return yield* Effect.fail(
+				new UnknownEnvironmentError(
+					environment,
+					Object.keys(environments ?? {}),
+				),
+			);
+		}
+
+		return {
+			...DEFAULTS,
+			...definedOnly(base),
+			...definedOnly(environment ? (environments?.[environment] ?? {}) : {}),
+			...fromEnvironment(),
+			...definedOnly(overrides),
+		};
+	});
 
 /**
  * The environments a config file defines, for reporting them.
  *
  * @param cwd - Directory to look for a config file in
  */
-export async function availableEnvironments(
-	cwd = process.cwd(),
-): Promise<string[]> {
-	return Object.keys((await loadConfigFile(cwd)).environments ?? {});
+export function availableEnvironments(cwd = process.cwd()): Promise<string[]> {
+	return Effect.runPromise(listEnvironments(cwd));
 }
+
+/** {@link availableEnvironments}, as an Effect. */
+export const listEnvironments = (
+	cwd = process.cwd(),
+): Effect.Effect<string[], ModuleImportError> =>
+	readConfigFile(cwd).pipe(
+		Effect.map((file) => Object.keys(file.environments ?? {})),
+	);
 
 /** Read the first config file that exists, or nothing. */
-async function loadConfigFile(cwd: string): Promise<ConfigFile> {
-	for (const filename of CONFIG_FILES) {
-		const path = resolve(cwd, filename);
-		if (!existsSync(path)) continue;
+const readConfigFile = (
+	cwd: string,
+): Effect.Effect<ConfigFile, ModuleImportError> =>
+	Effect.suspend(() => {
+		const path = CONFIG_FILES.map((filename) => resolve(cwd, filename)).find(
+			(candidate) => existsSync(candidate),
+		);
+		if (path === undefined) return Effect.succeed({});
 
-		const module = await importModule(path);
-		return (module.default ?? module) as ConfigFile;
-	}
-
-	return {};
-}
+		return importFile(path).pipe(
+			Effect.map((module) => (module.default ?? module) as ConfigFile),
+		);
+	});
 
 /** Connection settings from the environment. */
 function fromEnvironment(): Partial<CliConfig> {
@@ -153,34 +183,51 @@ function definedOnly<T extends object>(source: T): Partial<T> {
  * compiled to JavaScript first. Keeping this to a plain dynamic import is what
  * lets the package stay dependency-free.
  */
-export async function importModule(
+export function importModule(path: string): Promise<Record<string, unknown>> {
+	return Effect.runPromise(importFile(path));
+}
+
+/** {@link importModule}, as an Effect. */
+export const importFile = (
 	path: string,
-): Promise<Record<string, unknown>> {
-	// A cache-busting query means a long-running process sees edits to the file.
-	const url = `${pathToFileURL(path).href}?t=${Date.now()}`;
+): Effect.Effect<Record<string, unknown>, ModuleImportError> =>
+	Effect.suspend(() => {
+		// A cache-busting query means a long-running process sees edits to the file.
+		const url = `${pathToFileURL(path).href}?t=${Date.now()}`;
 
-	if (!existsSync(path)) {
-		throw new Error(`No such file: ${path}`);
-	}
-
-	try {
-		return (await import(url)) as Record<string, unknown>;
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-
-		// Only this one means the runtime cannot read TypeScript. A resolution
-		// failure looks similar and used to be swept in here, which reported a
-		// schema importing something that does not exist as "you need Bun" —
-		// while running under Bun. The underlying message already names what is
-		// missing, so it is better than anything this could say instead.
-		if (path.endsWith(".ts") && /Unknown file extension/.test(message)) {
-			throw new Error(
-				`Could not import ${path}.\n` +
-					"Importing TypeScript directly needs Bun, or Node 22.6+ with " +
-					"--experimental-strip-types. Alternatively point at a compiled .js file.",
+		if (!existsSync(path)) {
+			return Effect.fail(
+				new ModuleImportError({ message: `No such file: ${path}`, path }),
 			);
 		}
 
-		throw new Error(`Could not import ${path}: ${message}`);
+		return Effect.tryPromise({
+			try: () => import(url) as Promise<Record<string, unknown>>,
+			catch: (error) => importFailure(path, error),
+		});
+	});
+
+/** What a failed import of `path` says. */
+function importFailure(path: string, error: unknown): ModuleImportError {
+	const message = error instanceof Error ? error.message : String(error);
+
+	// Only this one means the runtime cannot read TypeScript. A resolution
+	// failure looks similar and used to be swept in here, which reported a
+	// schema importing something that does not exist as "you need Bun" —
+	// while running under Bun. The underlying message already names what is
+	// missing, so it is better than anything this could say instead.
+	if (path.endsWith(".ts") && /Unknown file extension/.test(message)) {
+		return new ModuleImportError({
+			message:
+				`Could not import ${path}.\n` +
+				"Importing TypeScript directly needs Bun, or Node 22.6+ with " +
+				"--experimental-strip-types. Alternatively point at a compiled .js file.",
+			path,
+		});
 	}
+
+	return new ModuleImportError({
+		message: `Could not import ${path}: ${message}`,
+		path,
+	});
 }
