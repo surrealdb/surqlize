@@ -70,7 +70,15 @@ import type { ApiEndpointSchema } from "./api";
 import { EdgeSchema } from "./edge";
 import type { FunctionCallable, InferParams } from "./function";
 import { type CreateSchemaLookup, createLookupFromSchemas } from "./lookup";
-import { TableSchema } from "./table";
+import {
+	type AnyModelConstructor,
+	type BoundModelConstructor,
+	bindModelClass,
+	commitModelTransactionLifecycle,
+	createModelTransactionLifecycle,
+	invalidateModelTransactionLifecycle,
+} from "./model";
+import { type AttachedModelOf, TableSchema } from "./table";
 
 /** Union type representing any table or edge schema. */
 export type AnyTable<Tb extends string = string> =
@@ -204,6 +212,72 @@ function typeFromValue(value: unknown): AbstractType {
 	}
 }
 
+/** The names of the tables bound to a class, those `db.model()` takes. */
+export type ModelTableNames<Tables> = {
+	[K in keyof Tables & string]: [AttachedModelOf<Tables[K]>] extends [never]
+		? never
+		: K;
+}[keyof Tables & string];
+
+/**
+ * `db.model(tb)`, typed: the class bound to table `tb`, its static queries on
+ * this ORM. See {@link Orm.model}.
+ */
+export type ModelRegistry<
+	T extends AnyTable[],
+	C extends SurrealHandle = SurrealHandle,
+> = {
+	model<Tb extends ModelTableNames<MappedTables<T>>>(
+		tb: Tb,
+	): BoundModelConstructor<
+		AttachedModelOf<MappedTables<T>[Tb]> & AnyModelConstructor,
+		MappedTables<T>[Tb],
+		Orm<T, C>
+	>;
+	/** {@link Orm.validated}, keeping `model()`. */
+	validated(enabled?: boolean): OrmWithModels<T, C>;
+	/** {@link Orm.withSignal}, keeping `model()`. */
+	withSignal(signal: AbortSignal | undefined): OrmWithModels<T, C>;
+	/** {@link Orm.transaction}, whose transaction has `model()` typed. */
+	transaction<R>(
+		cb: (tx: TransactionWithModels<T, C>) => Promise<R>,
+	): Promise<R>;
+	/** {@link Orm.transaction}, whose transaction has `model()` typed. */
+	transaction(): Promise<TransactionWithModels<T, C>>;
+};
+
+/**
+ * A transaction of an ORM {@link orm} returned: `tx.model(tb)` typed, as
+ * `db.model(tb)` is, its queries on the transaction.
+ */
+export type TransactionWithModels<
+	T extends AnyTable[],
+	C extends SurrealHandle = SurrealHandle,
+> = {
+	model<Tb extends ModelTableNames<MappedTables<T>>>(
+		tb: Tb,
+	): BoundModelConstructor<
+		AttachedModelOf<MappedTables<T>[Tb]> & AnyModelConstructor,
+		MappedTables<T>[Tb],
+		Orm<T, C>
+	>;
+	withSignal(signal: AbortSignal | undefined): TransactionWithModels<T, C>;
+	validated(enabled?: boolean): TransactionWithModels<T, C>;
+} & Transaction<T>;
+
+/**
+ * What {@link orm} returns: the ORM, with `db.model(tb)` typed. The registry
+ * comes first so that its `validated()` and `withSignal()` are the ones a call
+ * resolves to.
+ */
+export type OrmWithModels<
+	T extends AnyTable[],
+	C extends SurrealHandle = SurrealHandle,
+> = ModelRegistry<T, C> & Orm<T, C>;
+
+/** Each ORM handle's bound model classes, by table: one class per handle and table. */
+const modelCaches = new WeakMap<object, Map<string, AnyModelConstructor>>();
+
 /**
  * The main ORM entry point. Provides type-safe query builders for all
  * registered tables and edges.
@@ -256,6 +330,42 @@ export class Orm<
 	 * await db.create("user").content({ name: 42 }); // throws ValidationError
 	 * ```
 	 */
+	/**
+	 * The class bound to table `tb` ({@link TableSchema.attach}), with its static
+	 * queries (`select`, `create`, `insert`, `update`, `upsert`, `delete`) on
+	 * this ORM. The records they read are bound to it too, so each can
+	 * `select()`, `update()` and `delete()` itself and reach it as `$orm`. Each
+	 * ORM handle keeps its own class, so a query never takes another's
+	 * connection.
+	 */
+	// Typed by {@link ModelRegistry} on what `orm()` returns: typed here, its
+	// return type would make TypeScript measure `Orm`'s variance through every
+	// query type a model builds.
+	model(tb: never): unknown;
+	model(tb: string): unknown {
+		let cache = modelCaches.get(this);
+		if (!cache) {
+			cache = new Map();
+			modelCaches.set(this, cache);
+		}
+		const cached = cache.get(tb);
+		if (cached) return cached;
+
+		const schema = (this.tables as Record<string, AnyTable | undefined>)[tb];
+		if (!(schema instanceof TableSchema) || !schema.attachedModel) {
+			throw new OrmError(
+				`Cannot get a model for table "${tb}": the ORM has no model class attached`,
+			);
+		}
+		const model = bindModelClass(
+			schema.attachedModel as AnyModelConstructor,
+			this as unknown as Orm,
+			tb as never,
+		) as unknown as AnyModelConstructor;
+		cache.set(tb, model);
+		return model;
+	}
+
 	validated(enabled = true): Orm<T, C> {
 		return new Orm<T, C>(this.surreal, this.tables, this.lookup, {
 			validate: enabled,
@@ -773,18 +883,37 @@ export class Orm<
 	): Promise<Transaction<T> | R> {
 		// Dynamic import to avoid circular dependency
 		// (Transaction extends Orm)
-		return import("../query/transaction").then(({ Transaction: Tx }) =>
-			runTransaction<Transaction<T>, R>(
+		// The records a model reads in the transaction move to this ORM when it
+		// commits, and refuse their helpers when it is cancelled or fails.
+		const models = createModelTransactionLifecycle(this);
+		return import("../query/transaction").then(({ Transaction: Tx }) => {
+			const run = runTransaction<Transaction<T>, R>(
 				sessionOf(this.surreal, "transaction()"),
 				this.request,
 				(handle, control) =>
-					new Tx<T>(handle, control, this.tables, this.lookup, {
-						validate: this.validation,
-						request: this.request,
-					}),
+					new Tx<T>(
+						handle,
+						control,
+						this.tables,
+						this.lookup,
+						{ validate: this.validation, request: this.request },
+						models,
+					),
 				cb,
-			),
-		);
+			);
+			// The manual form ends at the transaction's commit() or cancel().
+			if (!cb) return run;
+			return run.then(
+				(result) => {
+					commitModelTransactionLifecycle(models);
+					return result;
+				},
+				(error: unknown) => {
+					invalidateModelTransactionLifecycle(models);
+					throw error;
+				},
+			);
+		});
 	}
 }
 
@@ -839,11 +968,11 @@ function isSchemaMap(value: unknown): value is SchemaMap {
 export function orm<C extends AnyConnection, T extends AnyTable[]>(
 	surreal: C,
 	...tables: T
-): Orm<T, C>;
+): OrmWithModels<T, C>;
 export function orm<C extends AnyConnection, S extends SchemaMap>(
 	surreal: C,
 	schema: S,
-): Orm<SchemaMapTables<S>, C>;
+): OrmWithModels<SchemaMapTables<S>, C>;
 /**
  * The form `Parameters<typeof orm>` reads, the last: its connection is the
  * type a WebSocket client has. A call with schemas resolves to a form above.

@@ -241,7 +241,7 @@ function writtenRow(type: ObjectType): ObjectType {
 		}
 		row =
 			type instanceof ModelType
-				? new ModelType(fields, type.model)
+				? new ModelType(fields, type.model, type.tb, type.usesModelBase)
 				: new ObjectType(fields);
 		writtenRows.set(type, row);
 	}

@@ -1,12 +1,14 @@
-import { escapeIdent, type RecordId, Table } from "surrealdb";
+import { escapeIdent, RecordId, Table } from "surrealdb";
 import { OrmError } from "../error.ts";
 import { ModelType } from "../schema/model-type.ts";
 import type { Orm } from "../schema/orm.ts";
+import type { DefaultFetchOf, TableSchema } from "../schema/table.ts";
 import type { RowTraversal } from "../schema/traversal.ts";
 import {
 	type AbstractType,
 	ArrayType,
 	type GraphType,
+	type HasDefault,
 	ObjectType,
 	type ObjectTypeInner,
 	OptionType,
@@ -149,12 +151,22 @@ type ResolveNested<
 						? FetchedSchema<O, F, Tails>
 						: F;
 
-/** Resolve a single fetched field given the nested paths (if any) beneath it. */
-type FetchField<O extends Orm, F extends AbstractType, Tails extends string> = [
-	Tails,
-] extends [never]
-	? ResolveLink<O, F>
-	: ResolveNested<O, F, Tails>;
+/**
+ * Resolve a single fetched field given the nested paths (if any) beneath it. A
+ * link with a default keeps the mark, so a write that leaves it to its default
+ * still types it as present.
+ */
+type FetchField<
+	O extends Orm,
+	F extends AbstractType,
+	Tails extends string,
+> = KeepDefault<
+	F,
+	[Tails] extends [never] ? ResolveLink<O, F> : ResolveNested<O, F, Tails>
+>;
+
+/** `R`, marked as having a default when the field `F` it resolves has one. */
+type KeepDefault<F, R> = F extends HasDefault ? R & HasDefault : R;
 
 /**
  * Transform an ObjectType by resolving every fetched field. A field is resolved
@@ -183,8 +195,57 @@ export type FetchedSchema<
 				}>
 			: E;
 
+/**
+ * The row a select on `T` gives before any projection: the table's schema with
+ * the relations it fetches by default ({@link TableSchema.withFetch}) resolved.
+ * A table that fetches none gives its schema as it is. Over several tables, a
+ * path is fetched when every table fetches it, as at runtime.
+ */
+export type DefaultEntry<
+	O extends Orm,
+	T extends keyof O["tables"] & string,
+> = [DefaultFetchOf<O["tables"][T]>] extends [never]
+	? O["tables"][T]["schema"]
+	: FetchedSchema<O, O["tables"][T]["schema"], DefaultFetchOf<O["tables"][T]>>;
+
+/**
+ * The paths a select over `tables` fetches by default: those every one of them
+ * fetches, mirroring {@link DefaultEntry}.
+ */
+export function defaultFetchOf(
+	orm: Orm,
+	tables: string | readonly string[],
+): string[] {
+	const names = typeof tables === "string" ? [tables] : tables;
+	const registry = orm.tables as Record<string, TableSchema | undefined>;
+	const lists = names.map((name) => registry[name]?.defaultFetch ?? []);
+	if (lists.length === 0) return [];
+	const [first, ...rest] = lists as [readonly string[], ...string[][]];
+	return first.filter((path) => rest.every((list) => list.includes(path)));
+}
+
+/**
+ * The row schema of a select over `tables` with `paths` fetched: the row, as
+ * {@link resolveSubjectSchema} gives it, with the paths resolved.
+ */
+function fetchedSubjectSchema(
+	orm: Orm,
+	tables: string | readonly string[],
+	paths: readonly string[],
+): AbstractType {
+	return resolveFetchObject(resolveSubjectSchema(orm, tables), paths, orm);
+}
+
 /** A sort expression computed in the projection under `alias`. */
 type HoistedSort = { alias: string; sql: string };
+
+/** A field list with the hoisted sort keys selected after it and omitted again. */
+function withHoisted(fields: string, hoisted: readonly HoistedSort[]): string {
+	if (hoisted.length === 0) return fields;
+	const sorts = hoisted.map((h) => `${h.sql} AS ${h.alias}`).join(", ");
+	const aliases = hoisted.map((h) => h.alias).join(", ");
+	return `${fields}, ${sorts} OMIT ${aliases}`;
+}
 
 /** One ORDER BY term. `hoist` marks an expression rather than a field path. */
 type OrderSpec<C extends WorkableContext> = {
@@ -241,7 +302,7 @@ function splitSchema(
 		}
 	}
 	return schema instanceof ModelType
-		? new ModelType(resolved, schema.model)
+		? new ModelType(resolved, schema.model, schema.tb, schema.usesModelBase)
 		: new ObjectType(resolved);
 }
 
@@ -253,8 +314,13 @@ export class SelectQuery<
 	O extends Orm,
 	C extends WorkableContext<O>,
 	T extends keyof O["tables"] & string,
-	E extends AbstractType = O["tables"][T]["schema"],
+	E extends AbstractType = DefaultEntry<O, T>,
 	Only extends boolean = false,
+	/**
+	 * The stored row `.where()` filters: the table's schema, links as ids. A
+	 * model's queries give it, where `O` is not known yet.
+	 */
+	Source extends AbstractType = O["tables"][T]["schema"],
 > extends Query<C, QueryResult<E, Only>> {
 	readonly [__ctx]: C;
 	private _only = false;
@@ -307,6 +373,13 @@ export class SelectQuery<
 			// remaining case (a RecordId) needs an explicit cast.
 			this.tb = String((subject as RecordId<T>).table) as T;
 		}
+
+		// The relations the table fetches by default (`table.withFetch()`).
+		const fetch = defaultFetchOf(orm, this.tb);
+		if (fetch.length > 0) {
+			this._fetch = fetch;
+			this._fetchResolvedType = fetchedSubjectSchema(orm, this.tb, fetch);
+		}
 	}
 
 	get entry(): E {
@@ -331,10 +404,10 @@ export class SelectQuery<
 		>;
 	}
 
-	only(): SelectQuery<O, C, T, E, true> {
+	only(): SelectQuery<O, C, T, E, true, Source> {
 		return this.derive((next) => {
 			next._only = true;
-		}) as SelectQuery<O, C, T, E, true>;
+		}) as SelectQuery<O, C, T, E, true, Source>;
 	}
 
 	/**
@@ -368,7 +441,7 @@ export class SelectQuery<
 				RowTraversal<C, T> &
 				RowExtend<C, ResolveEntry<E>>,
 		) => P,
-	): SelectQuery<O, C, T, R, Only> {
+	): SelectQuery<O, C, T, R, Only, Source> {
 		const tb = this.rowActionable(this.entry) as Actionable<
 			C,
 			ResolveEntry<E>
@@ -387,10 +460,10 @@ export class SelectQuery<
 		const entryFields = fields ? Object.entries(fields) : undefined;
 
 		return this.derive((next) => {
-			const select = next as unknown as SelectQuery<O, C, T, R, Only>;
+			const select = next as unknown as SelectQuery<O, C, T, R, Only, Source>;
 			select._entry = entry;
 			select._entryFields = entryFields;
-		}) as unknown as SelectQuery<O, C, T, R, Only>;
+		}) as unknown as SelectQuery<O, C, T, R, Only, Source>;
 	}
 
 	/**
@@ -401,23 +474,20 @@ export class SelectQuery<
 	 */
 	where(
 		cb: (
-			tb: Actionable<C, ResolveEntry<O["tables"][T]["schema"]>> &
-				RowTraversal<C, T>,
+			tb: Actionable<C, ResolveEntry<Source>> & RowTraversal<C, T>,
 		) => Workable<C>,
 	): this;
-	where(filter: WhereObject<C, ResolveEntry<O["tables"][T]["schema"]>>): this;
+	where(filter: WhereObject<C, ResolveEntry<Source>>): this;
 	where(
 		input:
 			| ((
-					tb: Actionable<C, ResolveEntry<O["tables"][T]["schema"]>> &
-						RowTraversal<C, T>,
+					tb: Actionable<C, ResolveEntry<Source>> & RowTraversal<C, T>,
 			  ) => Workable<C>)
-			| WhereObject<C, ResolveEntry<O["tables"][T]["schema"]>>,
+			| WhereObject<C, ResolveEntry<Source>>,
 	): this {
 		const tb = this.rowActionable(
 			resolveSubjectSchema(this[__ctx].orm, this.tb),
-		) as Actionable<C, ResolveEntry<O["tables"][T]["schema"]>> &
-			RowTraversal<C, T>;
+		) as Actionable<C, ResolveEntry<Source>> & RowTraversal<C, T>;
 
 		const condition =
 			typeof input === "function"
@@ -607,7 +677,7 @@ export class SelectQuery<
 	 */
 	split<F extends FieldKeys<O, T>>(
 		...fields: F[]
-	): SelectQuery<O, C, T, SplitEntry<E, F>, Only> {
+	): SelectQuery<O, C, T, SplitEntry<E, F>, Only, Source> {
 		if (this._groupBy !== undefined) {
 			throw new OrmError(
 				"split() cannot be combined with groupBy() or groupAll(): SurrealDB does not allow SPLIT and GROUP in one query",
@@ -622,7 +692,7 @@ export class SelectQuery<
 		}
 		return this.derive((next) => {
 			next._split = fields;
-		}) as unknown as SelectQuery<O, C, T, SplitEntry<E, F>, Only>;
+		}) as unknown as SelectQuery<O, C, T, SplitEntry<E, F>, Only, Source>;
 	}
 
 	private assertNotSplit(method: string): void {
@@ -633,25 +703,50 @@ export class SelectQuery<
 		}
 	}
 
+	/**
+	 * Fetch these relations: the result holds the records they reach in place of
+	 * their ids, and its type says so. The paths add to those fetched already,
+	 * the table's own ({@link TableSchema.withFetch}) included.
+	 */
 	fetch<P extends FetchPaths<O, T>>(
 		...fields: P[]
-	): SelectQuery<O, C, T, FetchedSchema<O, E, P>, Only> {
+	): SelectQuery<O, C, T, FetchedSchema<O, E, P>, Only, Source> {
 		// Build a resolved schema where fetched record references are replaced
 		// with the referenced table's ObjectType schema, recursing into nested
 		// paths so parse() validates the resolved objects instead of expecting
 		// RecordIds. SurrealDB expands every record along a fetched path, so
 		// `out.author` resolves both `out` and its nested `author`.
-		const currentSchema =
-			this._entry?.[__type] ?? resolveSubjectSchema(this[__ctx].orm, this.tb);
+		const paths = [...new Set([...(this._fetch ?? []), ...fields])];
+		const currentSchema = this._entry?.[__type];
 		const resolved =
-			currentSchema instanceof ObjectType
-				? resolveFetchObject(currentSchema, fields, this[__ctx].orm)
-				: undefined;
+			currentSchema === undefined
+				? fetchedSubjectSchema(this[__ctx].orm, this.tb, paths)
+				: currentSchema instanceof ObjectType
+					? resolveFetchObject(currentSchema, paths, this[__ctx].orm)
+					: undefined;
 
 		return this.derive((next) => {
-			next._fetch = fields;
+			next._fetch = paths;
 			if (resolved) next._fetchResolvedType = resolved;
-		}) as unknown as SelectQuery<O, C, T, FetchedSchema<O, E, P>, Only>;
+		}) as unknown as SelectQuery<O, C, T, FetchedSchema<O, E, P>, Only, Source>;
+	}
+
+	/**
+	 * Fetch nothing: drop the relations the table fetches by default
+	 * ({@link TableSchema.withFetch}) and any given to `.fetch()` so far, so each
+	 * link comes back as its record id. A `.fetch()` after it fetches again.
+	 * Call it before `.return()` and `.split()`, which type the row.
+	 */
+	withoutFetch(): SelectQuery<O, C, T, Source, Only, Source> {
+		if (this._entry !== undefined || (this._split && this._split.length > 0)) {
+			throw new OrmError(
+				"withoutFetch() must come before return() and split(): they typed the row with what it fetches",
+			);
+		}
+		return this.derive((next) => {
+			next._fetch = undefined;
+			next._fetchResolvedType = undefined;
+		}) as unknown as SelectQuery<O, C, T, Source, Only, Source>;
 	}
 
 	timeout(duration: string): this {
@@ -670,30 +765,59 @@ export class SelectQuery<
 	}
 
 	/**
+	 * Whether every sort key is computed in the projection under an alias: it is
+	 * when the query returns an object and is not grouped.
+	 *
+	 * Such a projection is a list of fields, and SurrealDB 3.0.x refuses to sort
+	 * one by a field it does not select ("Missing order idiom"), as 3.1 and 3.2
+	 * still do. It refuses to sort an object `VALUE { … }` at all. Each sort key
+	 * selected under its own alias, and dropped again with OMIT, sorts the rows by
+	 * the stored row's field on every version, as `VALUE { … }` does from 3.1 on.
+	 */
+	private hoistsEverySort(): boolean {
+		return this._entryFields !== undefined && this._groupBy === undefined;
+	}
+
+	/**
+	 * What one ORDER BY term sorts by: a field idiom, or the alias of a key
+	 * pushed onto `hoisted` for the projection to compute.
+	 */
+	private displaySortKey(
+		ctx: DisplayContext,
+		spec: OrderSpec<C>,
+		hoistAll: boolean,
+		hoisted: HoistedSort[],
+	): string {
+		const hoist = (sql: string) => {
+			const alias = `__order_${hoisted.length}`;
+			hoisted.push({ alias, sql });
+			return alias;
+		};
+		if (typeof spec.field === "string") {
+			const path = escapeIdiomPath(spec.field);
+			if (!hoistAll) return path;
+			const bare = ctx.bareRowsOf === this[__ctx].id;
+			return hoist(bare ? path : `$this.${path}`);
+		}
+		if (spec.hoist || hoistAll) return hoist(spec.field[__display](ctx));
+		// A field path is a bare idiom here: SurrealQL rejects `$this.field` in
+		// ORDER BY, so the row is named by its fields alone.
+		return spec.field[__display]({ ...ctx, bareRowsOf: this[__ctx].id });
+	}
+
+	/**
 	 * The ORDER BY clause. SurrealQL only sorts by field idioms, so an expression
 	 * term orders by an alias instead, and its SurrealQL is collected into
-	 * `hoisted` for the projection to compute under that alias.
+	 * `hoisted` for the projection to compute under that alias. A query that
+	 * returns an object sorts by an alias for every term
+	 * ({@link hoistsEverySort}).
 	 */
 	private displayOrderBy(ctx: DisplayContext, hoisted: HoistedSort[]): string {
 		if (!this._orderBy || this._orderBy.length === 0) return "";
 
+		const hoistAll = this.hoistsEverySort();
 		const orderParts = this._orderBy.map((spec) => {
-			let part: string;
-			if (typeof spec.field === "string") {
-				part = escapeIdiomPath(spec.field);
-			} else if (spec.hoist) {
-				const alias = `__order_${hoisted.length}`;
-				hoisted.push({ alias, sql: spec.field[__display](ctx) });
-				part = alias;
-			} else {
-				// A field path is a bare idiom here: SurrealQL rejects `$this.field`
-				// in ORDER BY, so the row is named by its fields alone.
-				part = spec.field[__display]({
-					...ctx,
-					bareRowsOf: this[__ctx].id,
-				});
-			}
-
+			let part = this.displaySortKey(ctx, spec, hoistAll, hoisted);
 			if (spec.collate) part += " COLLATE";
 			if (spec.numeric) part += " NUMERIC";
 			if (spec.direction) part += ` ${spec.direction}`;
@@ -705,26 +829,30 @@ export class SelectQuery<
 	}
 
 	/**
-	 * The projection after `SELECT`. An expression sort is computed beside `*`
-	 * under its alias and dropped again with OMIT, so it cannot be combined with a
-	 * return() projection (a VALUE projection has no OMIT to drop the alias from) or
-	 * with a grouped query (SurrealDB needs the sort key to be a selected field).
+	 * The projection after `SELECT`. A hoisted sort key is computed beside the
+	 * selected fields under its alias and dropped again with OMIT, so it cannot be
+	 * combined with a return() of a single value (a VALUE projection has no OMIT
+	 * to drop the alias from) or with a grouped query (SurrealDB needs the sort
+	 * key to be a selected field).
 	 *
 	 * A grouped or split query has to name its keys as selected fields, which an
 	 * object `VALUE { … }` cannot do, so its object projection is a field list
-	 * (`email AS writer, count(true) AS posts`). SurrealDB rejects a grouped query
-	 * with no projection, and one that does not select each of its keys, so both
-	 * are reported here as an {@link OrmError}.
+	 * (`email AS writer, count(true) AS posts`), as is that of a sorted query
+	 * ({@link hoistsEverySort}). SurrealDB rejects a grouped query with no
+	 * projection, and one that does not select each of its keys, so both are
+	 * reported here as an {@link OrmError}.
 	 */
 	private displayProjection(
 		ctx: DisplayContext,
 		bare: boolean,
 		hoisted: HoistedSort[],
+		thing: string,
 	): string {
 		this.assertHoistedSortAllowed(hoisted);
-		if (!this._entry) return this.displayUnprojected(hoisted);
+		if (!this._entry) return this.displayUnprojected(hoisted, thing);
 		const fields = this._entryFields;
-		if (!bare) return /* surql */ `VALUE ${this._entry[__display](ctx)}`;
+		if (!bare && hoisted.length === 0)
+			return /* surql */ `VALUE ${this._entry[__display](ctx)}`;
 
 		const exprs = fields
 			? fields.map(([, field]) => field[__display](ctx))
@@ -742,12 +870,18 @@ export class SelectQuery<
 		}
 
 		if (!fields) return /* surql */ `VALUE ${exprs[0]}`;
-		return fields
-			.map(([alias], i) => `${exprs[i]} AS ${escapeIdent(alias)}`)
-			.join(", ");
+		return withHoisted(
+			fields
+				.map(([alias], i) => `${exprs[i]} AS ${escapeIdent(alias)}`)
+				.join(", "),
+			hoisted,
+		);
 	}
 
-	/** An expression sort is hoisted into a `*` projection, so it cannot be combined with a return() or a grouped query. */
+	/**
+	 * A hoisted sort key is selected beside the row's fields, so it cannot be
+	 * combined with a return() of a single value or with a grouped query.
+	 */
 	private assertHoistedSortAllowed(hoisted: HoistedSort[]): void {
 		if (hoisted.length === 0) return;
 		if (this._groupBy !== undefined) {
@@ -755,24 +889,31 @@ export class SelectQuery<
 				"orderBy() with an expression cannot be combined with groupBy() or groupAll(): the sort key must be a selected field. Sort by a field, or by a name the return() projection selects.",
 			);
 		}
-		if (this._entry) {
+		if (this._entry && !this._entryFields) {
 			throw new OrmError(
-				"orderBy() with an expression cannot be combined with return(): the sort key would be returned with each row. Sort by a field, or return the value and sort in your code.",
+				"orderBy() with an expression cannot be combined with a return() of a single value: the sort key would be returned with each row. Return an object, or sort in your code.",
 			);
 		}
 	}
 
-	/** The projection of a query with no return(): `*`, with any hoisted sort keys beside it. */
-	private displayUnprojected(hoisted: HoistedSort[]): string {
+	/**
+	 * The projection of a query with no return(): `*`, with any hoisted sort keys
+	 * beside it.
+	 *
+	 * A record selected by its id names that id again as `id`. SurrealDB 3.0.x
+	 * answers `SELECT * FROM user:ada` without the row's `id` when the record was
+	 * written earlier in the same transaction (a batch is one), though a select of
+	 * the whole table keeps it; on every other version the alias is the id the
+	 * row already has.
+	 */
+	private displayUnprojected(hoisted: HoistedSort[], thing: string): string {
 		if (this._groupBy !== undefined) {
 			throw new OrmError(
 				"groupBy() and groupAll() need a return() projection of aggregates: SurrealDB cannot group SELECT *",
 			);
 		}
-		if (hoisted.length === 0) return "*";
-		const sorts = hoisted.map((h) => `${h.sql} AS ${h.alias}`).join(", ");
-		const aliases = hoisted.map((h) => h.alias).join(", ");
-		return `*, ${sorts} OMIT ${aliases}`;
+		const all = this.subject instanceof RecordId ? `*, ${thing} AS id` : "*";
+		return withHoisted(all, hoisted);
 	}
 
 	/** The SPLIT and GROUP clauses, which come after WHERE and before ORDER BY. */
@@ -806,7 +947,12 @@ export class SelectQuery<
 		const hoisted: HoistedSort[] = [];
 		const orderBy = this.displayOrderBy(ctx, hoisted);
 
-		const predicates = this.displayProjection(ctx, grouped || split, hoisted);
+		const predicates = this.displayProjection(
+			ctx,
+			grouped || split,
+			hoisted,
+			thing,
+		);
 		let query = /* surql */ `SELECT ${predicates} FROM ${this._only ? "ONLY " : ""}${thing}`;
 
 		if (this._filter)
@@ -839,7 +985,7 @@ export class SelectQuery<
  */
 export function resolveFetchObject(
 	schema: ObjectType,
-	paths: string[],
+	paths: readonly string[],
 	orm: Orm,
 ): ObjectType {
 	// Group paths by head segment, collecting the remaining (nested) paths.
@@ -859,7 +1005,7 @@ export function resolveFetchObject(
 		if (fieldType) resolved[head] = resolveFetchField(fieldType, tails, orm);
 	}
 	return schema instanceof ModelType
-		? new ModelType(resolved, schema.model)
+		? new ModelType(resolved, schema.model, schema.tb, schema.usesModelBase)
 		: new ObjectType(resolved);
 }
 

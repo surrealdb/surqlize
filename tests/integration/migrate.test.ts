@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Schema } from "effect";
-import { t, table } from "../../src";
+import { expr, type Orm, t, table } from "../../src";
 import { Migrator } from "../../src/migrate";
 import {
 	applied,
@@ -111,6 +111,25 @@ describe("Applying and reversing migrations", () => {
 		});
 		expect(Object.keys(info.fields)).not.toContain("age");
 		expect(await applied(db().surreal)).toHaveLength(1);
+	});
+
+	test("rollback restores a field the last migration changed", async () => {
+		await migrate(db().surreal, [table("user", { age: t.int() })]);
+		await migrate(db().surreal, [table("user", { age: t.int().default(0) })]);
+		const age = async () => {
+			const [info] = await db().surreal.query("INFO FOR TABLE user;", {
+				decoder: TableInfo,
+			});
+			return info.fields.age;
+		};
+		expect(await age()).toContain("DEFAULT 0");
+
+		expect(await rollback(db().surreal)).not.toBeNull();
+		expect(await age()).toContain("TYPE int");
+		expect(await age()).not.toContain("DEFAULT");
+		expect(await applied(db().surreal)).toHaveLength(1);
+		const pending = await plan(db().surreal, [table("user", { age: t.int() })]);
+		expect(pending.up).toEqual([]);
 	});
 
 	test("rollback returns null when there is no history", async () => {
@@ -295,5 +314,128 @@ describe("The migrator's Effects on a connection", () => {
 
 		const current = await db().surreal.runEffect(Migrator.introspect());
 		expect(current.tables.user).toBeUndefined();
+	});
+});
+
+describe("Computed fields under migration", () => {
+	const db = withTestDb({ perTest: true });
+
+	const post = table("post", { author: t.record("user") });
+	const user = (permissions = "array::distinct($this.grants)") =>
+		table("user", {
+			first: t.string(),
+			last: t.string(),
+			grants: t.array(t.string()),
+		})
+			.computed("permissions", t.array(t.string()), expr(permissions))
+			.computed("fullName", t.string(), (row) =>
+				row.first.concat(" ", row.last),
+			)
+			.computed("postCount", t.number(), (row, db: Orm<[typeof post]>) =>
+				db
+					.select("post")
+					.where((p) => p.author.eq(row.id))
+					.return((p) => p.id)
+					.wrap()
+					.len(),
+			);
+
+	/** What SurrealDB computes for the one user. */
+	const Computed = Schema.Tuple([
+		Schema.Array(
+			Schema.Struct({
+				permissions: Schema.Array(Schema.String),
+				fullName: Schema.String,
+				postCount: Schema.Number,
+			}),
+		),
+	]);
+
+	test("are created, computed, converge, change and roll back", async () => {
+		await migrate(db().surreal, [user(), post]);
+
+		const [info] = await db().surreal.query("INFO FOR TABLE user;", {
+			decoder: TableInfo,
+		});
+		for (const name of ["permissions", "fullName", "postCount"]) {
+			expect(info.fields[name]).toContain("COMPUTED");
+			expect(info.fields[name]).not.toContain("TYPE");
+		}
+
+		await db().surreal.query(
+			"CREATE user:ada SET first = 'Ada', last = 'Lovelace', grants = ['b', 'a', 'b']; CREATE post SET author = user:ada; CREATE post SET author = user:ada;",
+		);
+		const read = () =>
+			db().surreal.query("SELECT permissions, fullName, postCount FROM user;", {
+				decoder: Computed,
+			});
+		expect((await read())[0]).toEqual([
+			{ permissions: ["b", "a"], fullName: "Ada Lovelace", postCount: 2 },
+		]);
+
+		expect((await plan(db().surreal, [user(), post])).up).toEqual([]);
+
+		const changed = await plan(db().surreal, [
+			user("array::sort($this.grants)"),
+			post,
+		]);
+		expect(changed.up).toEqual([
+			"DEFINE FIELD OVERWRITE permissions ON TABLE user COMPUTED array::sort($this.grants);",
+		]);
+		await migrate(db().surreal, [user("array::sort($this.grants)"), post]);
+		expect((await read())[0][0]?.permissions).toEqual(["a", "b", "b"]);
+
+		await rollback(db().surreal);
+		expect((await read())[0][0]?.permissions).toEqual(["b", "a"]);
+		expect((await plan(db().surreal, [user(), post])).up).toEqual([]);
+	});
+
+	test("a field an earlier migration defined with a type becomes computed", async () => {
+		await db().surreal.query(
+			"DEFINE TABLE user SCHEMAFULL; DEFINE FIELD postCount ON TABLE user TYPE number;",
+		);
+
+		await migrate(db().surreal, [user(), post]);
+
+		const [info] = await db().surreal.query("INFO FOR TABLE user;", {
+			decoder: TableInfo,
+		});
+		expect(info.fields.postCount).toContain("COMPUTED");
+		expect((await plan(db().surreal, [user(), post])).up).toEqual([]);
+	});
+
+	test("one the schema drops is removed only under removeMissing", async () => {
+		await migrate(db().surreal, [user(), post]);
+		const plain = table("user", {
+			first: t.string(),
+			last: t.string(),
+			grants: t.array(t.string()),
+		});
+
+		expect((await plan(db().surreal, [plain, post])).up).toEqual([]);
+		// In the order the database reports its fields.
+		expect(
+			(
+				await plan(db().surreal, [plain, post], { removeMissing: true })
+			).up.toSorted(),
+		).toEqual([
+			"REMOVE FIELD fullName ON TABLE user;",
+			"REMOVE FIELD permissions ON TABLE user;",
+			"REMOVE FIELD postCount ON TABLE user;",
+		]);
+		expect(
+			(await plan(db().surreal, [user(), post], { removeMissing: true })).up,
+		).toEqual([]);
+	});
+
+	test("the migrator's Effects define them as the Promise API does", async () => {
+		const recorded = await db().surreal.runEffect(
+			Migrator.migrate([user(), post]),
+		);
+		expect(recorded?.up.filter((s) => s.includes(" COMPUTED ")).length).toBe(3);
+		expect(
+			(await db().surreal.runEffect(Migrator.plan([user(), post]))).hasChanges,
+		).toBe(false);
+		expect((await plan(db().surreal, [user(), post])).up).toEqual([]);
 	});
 });

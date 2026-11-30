@@ -41,6 +41,8 @@ import type { JsonPatchOp } from "./modification-methods.ts";
 import { type WhereObject, whereFromObject } from "./object-filter.ts";
 import { callOptions, diagnoseSdkError, sessionOf } from "./request.ts";
 import {
+	type DefaultEntry,
+	defaultFetchOf,
 	type FetchedSchema,
 	type FetchPaths,
 	resolveFetchObject,
@@ -483,7 +485,7 @@ export class LiveQuery<
 	O extends Orm,
 	C extends WorkableContext<O>,
 	T extends keyof O["tables"] & string,
-	E extends AbstractType = O["tables"][T]["schema"],
+	E extends AbstractType = DefaultEntry<O, T>,
 	V = E["infer"],
 > {
 	readonly [__ctx]: C;
@@ -510,6 +512,17 @@ export class LiveQuery<
 			this.tb = (subject[__type] as RecordType<T>).tb;
 		} else {
 			this.tb = String((subject as RecordId<T>).table) as T;
+		}
+
+		// The relations the table fetches by default (`table.withFetch()`).
+		const fetch = defaultFetchOf(orm, this.tb);
+		if (fetch.length > 0) {
+			this._fetch = fetch;
+			this._fetchResolvedType = resolveFetchObject(
+				resolveSubjectSchema(orm, this.tb),
+				fetch,
+				orm,
+			);
 		}
 	}
 
@@ -613,15 +626,17 @@ export class LiveQuery<
 	> {
 		// Reuse SelectQuery's resolved-schema logic so notification values are
 		// validated as the resolved records instead of expecting RecordIds.
+		// The paths add to those fetched already, the table's own included.
+		const paths = [...new Set([...(this._fetch ?? []), ...fields])];
 		const currentSchema =
 			this._entry?.[__type] ?? resolveSubjectSchema(this[__ctx].orm, this.tb);
 		const resolved =
 			currentSchema instanceof ObjectType
-				? resolveFetchObject(currentSchema, fields, this[__ctx].orm)
+				? resolveFetchObject(currentSchema, paths, this[__ctx].orm)
 				: undefined;
 
 		return this.derive((next) => {
-			next._fetch = fields;
+			next._fetch = paths;
 			if (resolved) next._fetchResolvedType = resolved;
 		}) as unknown as LiveQuery<
 			O,

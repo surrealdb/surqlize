@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { edge, t, table } from "../../../src";
+import { edge, expr, type Orm, t, table } from "../../../src";
 import { diff } from "../../../src/migrator/diff";
 import type {
 	CurrentSchema,
@@ -115,11 +115,11 @@ describe("A changed field", () => {
 		]);
 	});
 
-	test("rolls back to the stored definition verbatim", () => {
+	test("rolls back to the stored definition, overwriting the new one", () => {
 		const result = diff([table("user", { age: t.int().default(0) })], current);
 
 		expect(result.down).toContain(
-			"DEFINE FIELD age ON user TYPE int PERMISSIONS FULL;",
+			"DEFINE FIELD OVERWRITE age ON user TYPE int PERMISSIONS FULL;",
 		);
 	});
 });
@@ -717,5 +717,137 @@ describe("The shape of a diff", () => {
 		const result = diff([table("a", { x: t.string() })], empty);
 
 		expect(result.up).toEqual(result.changes.flatMap((c) => c.up));
+	});
+});
+
+describe("Computed fields", () => {
+	const post = table("post", { author: t.record("user") });
+	const user = (expression: string) =>
+		table("user", { first: t.string(), last: t.string() })
+			.computed("permissions", t.array(t.string()), expr(expression))
+			.computed("postCount", t.number(), (row, db: Orm<[typeof post]>) =>
+				db
+					.select("post")
+					.where((p) => p.author.eq(row.id))
+					.return((p) => p.id)
+					.wrap()
+					.len(),
+			);
+
+	/** The fields as SurrealDB 3.3.4 stores them. */
+	const stored = {
+		first: "DEFINE FIELD first ON user TYPE string PERMISSIONS FULL",
+		last: "DEFINE FIELD last ON user TYPE string PERMISSIONS FULL",
+		permissions:
+			"DEFINE FIELD permissions ON user COMPUTED array::distinct($this.grants) PERMISSIONS FULL",
+		postCount:
+			"DEFINE FIELD postCount ON user COMPUTED array::len((SELECT VALUE $this.id FROM post WHERE $this.author = $parent.id)) PERMISSIONS FULL",
+	};
+
+	test("are created with the table, after its other fields, never with a type", () => {
+		const result = diff([user("array::distinct($this.grants)"), post], empty);
+		const up = upFor(result, "table.create");
+		expect(up.slice(0, 5)).toEqual([
+			"DEFINE TABLE user TYPE NORMAL SCHEMAFULL;",
+			"DEFINE FIELD first ON TABLE user TYPE string;",
+			"DEFINE FIELD last ON TABLE user TYPE string;",
+			"DEFINE FIELD permissions ON TABLE user COMPUTED array::distinct($this.grants);",
+			"DEFINE FIELD postCount ON TABLE user COMPUTED (array::len(((SELECT VALUE $this.id FROM post WHERE $this.author = $parent.id))));",
+		]);
+	});
+
+	test("are created on a table that exists, and rolled back by removing them", () => {
+		const result = diff(
+			[user("array::distinct($this.grants)"), post],
+			database({
+				name: "user",
+				fields: { first: stored.first, last: stored.last },
+			}),
+		);
+		const created = result.changes.filter((c) => c.kind === "field.create");
+		expect(created.map((c) => c.target)).toEqual([
+			"user.permissions",
+			"user.postCount",
+		]);
+		expect(created.map((c) => c.down)).toEqual([
+			["REMOVE FIELD permissions ON TABLE user;"],
+			["REMOVE FIELD postCount ON TABLE user;"],
+		]);
+	});
+
+	/** The database once both tables are defined. */
+	function defined(fields: Record<string, string> = stored): CurrentSchema {
+		const current = database({ name: "user", fields });
+		current.tables.post = {
+			name: "post",
+			definition: "DEFINE TABLE post TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+			fields: {
+				author:
+					"DEFINE FIELD author ON post TYPE record<user> PERMISSIONS FULL",
+			},
+			indexes: {},
+			events: {},
+		};
+		return current;
+	}
+
+	test("converge once the database holds them", () => {
+		const result = diff(
+			[user("array::distinct($this.grants)"), post],
+			defined(),
+			{ removeMissing: true },
+		);
+		expect(result.changes).toEqual([]);
+	});
+
+	test("one that queries a table the schema does not declare is refused by name", () => {
+		expect(() =>
+			diff([user("array::distinct($this.grants)")], defined()),
+		).toThrow(/computed field "user.postCount"/);
+	});
+
+	test("a changed expression is redefined with OVERWRITE, and rolls back to the stored one", () => {
+		const result = diff([user("array::sort($this.grants)"), post], defined());
+		expect(result.changes).toEqual([
+			{
+				kind: "field.modify",
+				target: "user.permissions",
+				up: [
+					"DEFINE FIELD OVERWRITE permissions ON TABLE user COMPUTED array::sort($this.grants);",
+				],
+				display: [
+					"DEFINE FIELD OVERWRITE permissions ON TABLE user COMPUTED array::sort($this.grants);",
+				],
+				down: [
+					"DEFINE FIELD OVERWRITE permissions ON user COMPUTED array::distinct($this.grants) PERMISSIONS FULL;",
+				],
+			},
+		]);
+	});
+
+	test("a field stored with a type, as earlier migrations made it, becomes computed", () => {
+		const result = diff(
+			[user("array::distinct($this.grants)"), post],
+			defined({
+				...stored,
+				postCount:
+					"DEFINE FIELD postCount ON user TYPE number PERMISSIONS FULL",
+			}),
+		);
+		expect(upFor(result, "field.modify")).toEqual([
+			"DEFINE FIELD OVERWRITE postCount ON TABLE user COMPUTED (array::len(((SELECT VALUE $this.id FROM post WHERE $this.author = $parent.id))));",
+		]);
+	});
+
+	test("one the schema drops is removed under removeMissing", () => {
+		const result = diff(
+			[table("user", { first: t.string(), last: t.string() })],
+			database({ name: "user", fields: stored }),
+			{ removeMissing: true },
+		);
+		expect(result.changes.map((c) => [c.kind, c.target])).toEqual([
+			["field.remove", "user.permissions"],
+			["field.remove", "user.postCount"],
+		]);
 	});
 });

@@ -1,6 +1,13 @@
 import { OrmError } from "../error.ts";
 import type { CreateSchemaLookup } from "../schema/lookup.ts";
 import {
+	commitModelTransactionLifecycle,
+	invalidateModelTransactionLifecycle,
+	type ModelRuntimeContext,
+	type ModelTransactionLifecycle,
+	registerModelContext,
+} from "../schema/model.ts";
+import {
 	type AnyTable,
 	type MappedTables,
 	Orm,
@@ -36,10 +43,19 @@ export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
 		tables: MappedTables<T>,
 		lookup: CreateSchemaLookup<T>,
 		options: OrmOptions = {},
+		/** What the transaction's records share; see {@link ModelTransactionLifecycle}. */
+		private readonly _models?: ModelTransactionLifecycle,
 	) {
 		super(handle, tables, lookup, options);
 		this._handle = handle;
 		this._control = control;
+	}
+
+	/** A record read through this transaction: it moves to the parent ORM on commit. */
+	[registerModelContext](context: ModelRuntimeContext): void {
+		if (this._models?.state !== "active") return;
+		context.lifecycle = this._models;
+		this._models.contexts.add(context);
 	}
 
 	/**
@@ -58,6 +74,7 @@ export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
 			this.tables,
 			this.lookup,
 			{ validate: this.validation, request: bound.request },
+			this._models,
 		);
 	}
 
@@ -69,6 +86,7 @@ export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
 			this.tables,
 			this.lookup,
 			{ validate: enabled, request: this.request },
+			this._models,
 		);
 	}
 
@@ -95,13 +113,24 @@ export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
 	 * Commit this transaction to the datastore, applying all changes.
 	 */
 	commit(): Promise<void> {
-		return this._control.commit().then(() => undefined);
+		return this._control.commit().then(
+			() => {
+				if (this._models) commitModelTransactionLifecycle(this._models);
+			},
+			(error: unknown) => {
+				if (this._models) invalidateModelTransactionLifecycle(this._models);
+				throw error;
+			},
+		);
 	}
 
 	/**
 	 * Cancel this transaction, discarding all changes.
 	 */
 	cancel(): Promise<void> {
+		// The records refuse their helpers whether or not the cancel succeeds:
+		// what they read is not known to have been kept.
+		if (this._models) invalidateModelTransactionLifecycle(this._models);
 		return this._control.cancel().then(() => undefined);
 	}
 }

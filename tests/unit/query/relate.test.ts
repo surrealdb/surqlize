@@ -336,9 +336,9 @@ describe("RELATE endpoints from queries", () => {
 			.relate("authored", db.select("user", "alice"), db.select("post", "p1"))
 			[__display](displayContext());
 
-		expect(sql).toContain("RELATE (SELECT * FROM");
+		expect(sql).toContain("RELATE (SELECT *, $_v1 AS id FROM $_v1)");
 		expect(sql).toContain(")->");
-		expect(sql).toContain("->(SELECT * FROM");
+		expect(sql).toContain("->(SELECT *, $_v2 AS id FROM $_v2)");
 	});
 
 	test("a query whose rows have no id is rejected", () => {

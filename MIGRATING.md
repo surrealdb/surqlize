@@ -8,7 +8,7 @@ This guide covers what surqlize users meet. For every 2.x call of the SDK itself
 
 ## Installing
 
-The `surrealdb` 3.0 SDK is not on npm. Install it, and surqlize, from git package refs. Each holds the built package, so nothing is built on install. surqlize's tags have the form `surqlize-<version>`, such as `surqlize-1.0.0-alpha.1`. `effect` 4 is a peer of the SDK and of surqlize, so install it too.
+The `surrealdb` 3.0 SDK is not on npm. Install it, and surqlize, from git package refs. Each holds the built package, so nothing is built on install. surqlize's tags have the form `surqlize-<version>`, such as `surqlize-1.0.0-alpha.3`. `effect` 4 is a peer of the SDK and of surqlize, so install it too.
 
 Before:
 
@@ -24,8 +24,8 @@ Before:
 After:
 
 ```bash
-bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1 \
-  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2 \
+bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3 \
+  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4 \
   effect@^4.1.7
 ```
 
@@ -33,8 +33,8 @@ bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1 \
 {
   "dependencies": {
     "effect": "^4.1.7",
-    "surqlize": "github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1",
-    "surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2"
+    "surqlize": "github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3",
+    "surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4"
   }
 }
 ```
@@ -439,6 +439,13 @@ const [users] = await surreal.withTransaction((tx) =>
 );
 ```
 
+## A table's linked class: `attachedModel`
+
+`TableSchema.model` was the class given to `table(tb, fields, Class)`. It is now
+`TableSchema.attachedModel`, and `model()` is a method: it gives the base class
+of a model, whose instances query through the ORM that read them (see the
+README's "Model helpers"). `table(tb, fields, Class)` works as before.
+
 ## An empty batch
 
 `db.batch()` with no queries still resolves to `[]`. In 0.1 it passed an empty list to the 2.x SDK's `transaction()`, which answered `[]`. The 3.0 SDK refuses an empty request, so surqlize now sends nothing and resolves to `[]` itself. An aborted signal still rejects an empty batch with the signal's reason, as it would a batch with something to send.
@@ -456,3 +463,22 @@ const results = await db.batch(); // [], nothing is sent
 
 await db.batch().signal(AbortSignal.abort(reason)); // rejects with `reason`
 ```
+
+## Computed fields under the migrator
+
+The migrator and `generateSchema()` define a table's computed fields with its other fields, each as `DEFINE FIELD … COMPUTED`. In 0.1 the migrator defined a computed field as an ordinary field of its type, and `db.defineComputed()` had to run after it to make it computed. A field an earlier migration defined that way is redefined as computed by the next `migrate`, which `plan` shows as a `field.modify`. `.computed()` also takes raw SurrealQL, `expr("…")`, for an expression the query builder cannot write.
+
+Before:
+
+```ts
+await migrate(surreal, [user, post]); // DEFINE FIELD fullName … TYPE string
+await db.defineComputed(); // DEFINE FIELD OVERWRITE fullName … COMPUTED (…)
+```
+
+After:
+
+```ts
+await migrate(surreal, [user, post]); // DEFINE FIELD fullName … COMPUTED (…)
+```
+
+`db.defineComputed()` still defines computed fields on their own.

@@ -80,13 +80,27 @@ describe("ORDER BY an expression", () => {
 		expect(sql).toContain("ORDER BY __order_0 ASC, __order_1 DESC");
 	});
 
-	test("an expression sort combined with return() is rejected rather than leaking its alias", () => {
+	test("an expression sort beside a returned object is selected under its alias and omitted", () => {
+		const { sql } = render(
+			db
+				.select("doc")
+				.orderBy((d) => vector.magnitude(d.embedding), "DESC")
+				.return((d) => ({ title: d.title })),
+		);
+
+		expect(sql).toBe(
+			"(SELECT $this.title AS title, vector::magnitude($this.embedding) AS __order_0 OMIT __order_0 FROM $_v0 ORDER BY __order_0 DESC)",
+		);
+	});
+
+	test("an expression sort combined with a return() of a single value is rejected rather than leaking its alias", () => {
 		const query = db
 			.select("doc")
 			.orderBy((d) => vector.magnitude(d.embedding), "DESC")
-			.return((d) => ({ title: d.title }));
+			.return((d) => d.title);
 
 		expect(() => render(query)).toThrow(OrmError);
+		expect(() => render(query)).toThrow(/a return\(\) of a single value/);
 	});
 
 	test("an expression sort combined with groupBy() is rejected: a grouped sort key must be a selected field", () => {
@@ -132,5 +146,106 @@ describe("ORDER BY an expression", () => {
 				.orderByNumeric((d) => vector.magnitude(d.embedding), "DESC"),
 		);
 		expect(sql).toContain("ORDER BY __order_0 NUMERIC DESC");
+	});
+});
+
+// SurrealDB 3.0.x refuses ORDER BY on an object `SELECT VALUE { … }`, and on a
+// field list that does not select the sort key ("Missing order idiom"), as 3.1
+// and 3.2 do too. A query returning an object is a field list, and each of its
+// sort keys is selected under its own alias and omitted again.
+describe("ORDER BY beside a returned object", () => {
+	const doc = table("doc", {
+		title: t.string(),
+		age: t.number(),
+		name: t.object({ first: t.string(), last: t.string() }),
+		tags: t.array(t.string()),
+	});
+
+	const db = orm({} as SurrealConnection, doc);
+
+	test("a field name sorts by the stored field, under an alias", () => {
+		const { sql } = render(
+			db
+				.select("doc")
+				.where((d) => d.age.gt(1))
+				.orderBy("age")
+				.return((d) => ({ title: d.title, age: d.age })),
+		);
+
+		expect(sql).toBe(
+			"(SELECT $this.title AS title, $this.age AS age, $this.age AS __order_0 OMIT __order_0 FROM $_v0 WHERE $this.age > $_v1 ORDER BY __order_0)",
+		);
+		expect(sql).not.toContain("VALUE");
+	});
+
+	test("a field the object does not select sorts all the same", () => {
+		const { sql } = render(
+			db
+				.select("doc")
+				.orderBy((d) => d.name.last, "DESC")
+				.orderByNumeric("age")
+				.orderByCollate("title", "ASC")
+				.return((d) => ({ first: d.name.first }))
+				.limit(2),
+		);
+
+		expect(sql).toBe(
+			"(SELECT $this.name.first AS first, $this.name.last AS __order_0, $this.age AS __order_1, $this.title AS __order_2 OMIT __order_0, __order_1, __order_2 FROM $_v0 ORDER BY __order_0 DESC, __order_1 NUMERIC, __order_2 COLLATE ASC LIMIT $_v1)",
+		);
+	});
+
+	test("an object sort spec sorts under aliases too", () => {
+		const { sql } = render(
+			db
+				.select("doc")
+				.orderBy({ name: { last: "asc" }, age: "desc" })
+				.return((d) => ({ title: d.title })),
+		);
+
+		expect(sql).toContain(
+			"$this.name.last AS __order_0, $this.age AS __order_1 OMIT __order_0, __order_1",
+		);
+		expect(sql).toContain("ORDER BY __order_0 ASC, __order_1 DESC");
+	});
+
+	test("a split row names its sort key bare", () => {
+		const { sql } = render(
+			db
+				.select("doc")
+				.split("tags")
+				.orderBy("age", "DESC")
+				.return((d) => ({ tags: d.tags, title: d.title })),
+		);
+
+		expect(sql).toBe(
+			"(SELECT tags AS tags, title AS title, age AS __order_0 OMIT __order_0 FROM $_v0 SPLIT tags ORDER BY __order_0 DESC)",
+		);
+	});
+
+	test("an object that is not sorted stays a VALUE projection", () => {
+		const { sql } = render(
+			db.select("doc").return((d) => ({ title: d.title })),
+		);
+		expect(sql).toBe("(SELECT VALUE { title: $this.title } FROM $_v0)");
+	});
+
+	test("a single returned value and a grouped query sort as before", () => {
+		expect(
+			render(
+				db
+					.select("doc")
+					.orderBy("age")
+					.return((d) => d.title),
+			).sql,
+		).toBe("(SELECT VALUE $this.title FROM $_v0 ORDER BY age)");
+		expect(
+			render(
+				db
+					.select("doc")
+					.groupBy("title")
+					.orderBy("title")
+					.return((d) => ({ title: d.title })),
+			).sql,
+		).toBe("(SELECT title AS title FROM $_v0 GROUP BY title ORDER BY title)");
 	});
 });

@@ -110,6 +110,34 @@ describe("surqlize/effect", () => {
 		expect(after).toHaveLength(1);
 	});
 
+	// SurrealDB 3.0.x answers `SELECT * FROM user:hopper` without the row's `id`
+	// when the record was written earlier in the same transaction.
+	test("a record selected by its id where it was written keeps its id", async () => {
+		const [, batched] = await run(
+			db.batch(
+				db.create("user", "hopper").content({ name: "Hopper", age: 85 }),
+				db.select("user", "hopper"),
+			),
+		);
+		expect(batched).toEqual([
+			{ id: new RecordId("user", "hopper"), name: "Hopper", age: 85 },
+		]);
+
+		const inTransaction = await run(
+			db.transaction((tx) =>
+				Effect.gen(function* () {
+					yield* db.execute(db.update("user", "hopper").merge({ age: 86 }), tx);
+					return yield* db.execute(db.select("user", "hopper").only(), tx);
+				}),
+			),
+		);
+		expect(inTransaction).toEqual({
+			id: new RecordId("user", "hopper"),
+			name: "Hopper",
+			age: 86,
+		});
+	});
+
 	test("a transaction is cancelled when its body fails", async () => {
 		const result = await exit(
 			db.transaction((tx) =>

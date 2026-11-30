@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Schema } from "effect";
-import { edge, expr, t, table } from "../../src";
+import { edge, expr, type Orm, t, table } from "../../src";
 import type { Definition } from "../../src/cli/schema";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
@@ -211,6 +211,49 @@ describe("Convergence", () => {
 		];
 
 		expect(await applyTwice(definitions)).toEqual([]);
+	});
+
+	test("a function whose body uses IN, NOT IN and a THROW as a value", async () => {
+		// Stored as INSIDE, NOTINSIDE and `?? (THROW …)`.
+		const definitions = [
+			storedFunction("can", {
+				args: [
+					["cap", "string"],
+					["caps", "array<string>"],
+				],
+				returns: "bool",
+				body: "RETURN $cap IN $caps OR $cap NOT IN ['root'] ?? THROW 'no capability';",
+			}),
+		];
+
+		expect(await applyTwice(definitions)).toEqual([]);
+	});
+
+	test("computed fields, raw SurrealQL and the query builder's, one named permissions", async () => {
+		const post = table("post", { author: t.record("user") });
+		const user = table("user", {
+			first: t.string(),
+			last: t.string(),
+			grants: t.array(t.string()),
+		})
+			.computed(
+				"permissions",
+				t.array(t.string()),
+				expr("array::distinct($this.grants)"),
+			)
+			.computed("fullName", t.string(), (row) =>
+				row.first.concat(" ", row.last),
+			)
+			.computed("postCount", t.number(), (row, db: Orm<[typeof post]>) =>
+				db
+					.select("post")
+					.where((p) => p.author.eq(row.id))
+					.return((p) => p.id)
+					.wrap()
+					.len(),
+			);
+
+		expect(await applyTwice([user, post])).toEqual([]);
 	});
 
 	test("configs", async () => {

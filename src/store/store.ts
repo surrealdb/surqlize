@@ -10,6 +10,8 @@ import type { LiveMessage } from "../query/live";
 import type { CreateInput } from "../query/modification-methods";
 import { isServerFailure } from "../query/request";
 import type { SelectQuery } from "../query/select";
+import { bindModelContexts, hydrateModelRow } from "../schema/model";
+import { ModelType } from "../schema/model-type";
 import type { Orm } from "../schema/orm";
 import type { WorkableContext } from "../utils";
 import { matchesWhere } from "./match";
@@ -19,7 +21,10 @@ import {
 	type OutboxOp,
 	type OutboxStorage,
 } from "./outbox";
-import { applyOverlay } from "./overlay";
+import {
+	applyOverlayWithMaterializer,
+	type OverlayMaterializer,
+} from "./overlay";
 import {
 	type ConnectionSignal,
 	QueryStore,
@@ -474,7 +479,43 @@ export class Store<O extends Orm> {
 		const query = (build ? build(select as never) : select) as {
 			execute(): PromiseLike<unknown>;
 			prepare(): { query: string; bindings: unknown };
+			entry?: unknown;
 		};
+		// A query whose rows are model instances shows its waiting writes as
+		// instances too, each built by the model and bound to this ORM. A
+		// model's hydrate() must take a partial row: a waiting create lacks what
+		// the database would fill in.
+		const rowSchema = query.entry;
+		const hydrate = (row: Record<string, unknown>) => {
+			if (!(rowSchema instanceof ModelType)) return row;
+			const model = hydrateModelRow(
+				rowSchema.model,
+				rowSchema.tb,
+				rowSchema.usesModelBase,
+				row,
+			);
+			bindModelContexts(model, rowSchema, db);
+			return model;
+		};
+		const materializer: OverlayMaterializer<unknown> | undefined =
+			rowSchema instanceof ModelType
+				? {
+						create: (row) => hydrate(row),
+						update: (row, data) => {
+							if (!(row instanceof rowSchema.model)) return undefined;
+							const record = Object.fromEntries(
+								Object.entries(row).filter(
+									([, value]) => typeof value !== "function",
+								),
+							);
+							return hydrate({
+								...record,
+								...data,
+								id: (row as { id: unknown }).id,
+							});
+						},
+					}
+				: undefined;
 		// A query that is a plain filter can be checked against records on the
 		// client, which lets a local write enter or leave the result at once.
 		const filter = build
@@ -522,9 +563,25 @@ export class Store<O extends Orm> {
 				overlay: {
 					apply: (rows, direct) => {
 						const ops = this.#outbox.forTable(tb);
-						if (direct) return applyOverlay(rows, ops, recordKey, true);
-						if (!filter) return applyOverlay(rows, ops, recordKey, false);
-						return applyOverlay(
+						if (direct)
+							return applyOverlayWithMaterializer(
+								rows,
+								ops,
+								recordKey,
+								true,
+								undefined,
+								materializer,
+							);
+						if (!filter)
+							return applyOverlayWithMaterializer(
+								rows,
+								ops,
+								recordKey,
+								false,
+								undefined,
+								materializer,
+							);
+						return applyOverlayWithMaterializer(
 							rows,
 							ops,
 							recordKey,
@@ -532,6 +589,7 @@ export class Store<O extends Orm> {
 								!filter.ordered &&
 								matchesWhere(filter.where, row, { partial: true }) === true,
 							(row) => matchesWhere(filter.where, row) !== false,
+							materializer,
 						);
 					},
 					subscribe: this.#outbox.subscribe,
@@ -623,7 +681,7 @@ export class TableWriter<O extends Orm, Tb extends keyof O["tables"] & string> {
 	 * be used straight away, before the database has seen it.
 	 */
 	create(
-		data: CreateInput<Schema<O, Tb>>,
+		data: CreateInput<Schema<O, Tb>, "accept">,
 		options: { id?: RecordIdValue } = {},
 	): Write<Tb, RowOf<O, Tb>> {
 		return this.#write(
@@ -647,8 +705,15 @@ export class TableWriter<O extends Orm, Tb extends keyof O["tables"] & string> {
 	}
 }
 
-/** Create a {@link Store} over an ORM. */
-export function createStore<O extends Orm>(
+/**
+ * Create a {@link Store} over an ORM.
+ *
+ * The bound is `Orm<any>`, which any ORM meets at once: checking an ORM of
+ * given tables against `Orm` itself relates their tables to `AnyTable[]`, which
+ * TypeScript 7 reports as infinitely circular (TS5114).
+ */
+// biome-ignore lint/suspicious/noExplicitAny: an ORM of any tables
+export function createStore<O extends Orm<any>>(
 	db: O,
 	options?: StoreOptions,
 ): Store<O> {

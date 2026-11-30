@@ -9,6 +9,7 @@ import {
 	Uuid,
 } from "surrealdb";
 import type { FieldPermissions } from "../schema/ddl/permissions";
+import type { StandardSchemaProps } from "../standard-schema";
 import type { FieldDdl, FieldDefault, OnDeleteAction } from "./ddl";
 import {
 	converting,
@@ -61,12 +62,25 @@ export type DefaultValue<T = unknown> = T | (() => T) | SurqlExpression;
 /** Marks a type that carries a default, making it optional on create. */
 export type HasDefault = { readonly _default: DefaultValue };
 
-export abstract class AbstractType<T = unknown> {
+export abstract class AbstractType<T = unknown, A = T> {
 	abstract readonly name: string;
 	abstract readonly expected: string | [string, string, ...string[]];
 
+	/** The value a read gives. */
 	infer = undefined as unknown as T;
-	accept = undefined as unknown as T;
+	/**
+	 * The value a write takes: `infer`, except that an array or a set may be
+	 * readonly, at any depth.
+	 */
+	accept = undefined as unknown as A;
+
+	/**
+	 * This type as a [Standard Schema](https://standardschema.dev), installed on
+	 * the prototype by `installStandardSchema`. Declared here rather than by
+	 * augmenting this module, since the published declarations are bundled and
+	 * an augmentation of `./types/classes` would name a module they do not have.
+	 */
+	declare readonly "~standard": StandardSchemaProps<unknown, T>;
 
 	/**
 	 * This type as an Effect Schema. Decoding a value the database returned
@@ -430,7 +444,8 @@ export class UuidType extends AbstractType<Uuid> {
 }
 
 export class OptionType<T extends AbstractType> extends AbstractType<
-	T["infer"] | undefined
+	T["infer"] | undefined,
+	T["accept"] | undefined
 > {
 	name = "option" as const;
 	get expected() {
@@ -528,6 +543,9 @@ export class ObjectType<
 > extends AbstractType<
 	{
 		[K in keyof T]: T[K]["infer"];
+	} & {},
+	{
+		[K in keyof T]: T[K]["accept"];
 	} & {}
 > {
 	name = "object" as const;
@@ -572,6 +590,15 @@ export class ArrayType<
 		? { [K in keyof T]: T[K] extends AbstractType ? T[K]["infer"] : never }
 		: T extends AbstractType
 			? T["infer"][]
+			: never,
+	T extends AbstractType[]
+		? {
+				readonly [K in keyof T]: T[K] extends AbstractType
+					? T[K]["accept"]
+					: never;
+			}
+		: T extends AbstractType
+			? readonly T["accept"][]
 			: never
 > {
 	name = "array" as const;
@@ -666,6 +693,11 @@ export class UnionType<T extends AbstractType[]> extends AbstractType<
 	T extends AbstractType[]
 		? {
 				[K in keyof T]: T[K] extends AbstractType ? T[K]["infer"] : never;
+			}[number]
+		: never,
+	T extends AbstractType[]
+		? {
+				[K in keyof T]: T[K] extends AbstractType ? T[K]["accept"] : never;
 			}[number]
 		: never
 > {
@@ -831,7 +863,7 @@ export class AnyType extends AbstractType<unknown> {
  */
 export class SetType<
 	T extends AbstractType = AbstractType,
-> extends AbstractType<Set<T["infer"]>> {
+> extends AbstractType<Set<T["infer"]>, ReadonlySet<T["accept"]>> {
 	name = "set" as const;
 	get expected() {
 		return `Set<${this._schema.expected}>`;

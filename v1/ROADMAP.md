@@ -1,6 +1,6 @@
 # surqlize 1.0 roadmap
 
-Each alpha is one commit on `v1-effect`, squash-merged from a pull request in this fork, and tagged `v1-effect-alpha.N`. alpha.0 was the setup: surqlize on the surrealdb 3.0 client. alpha.1 makes it usable and adoptable. alpha.2 puts Effect at its heart. alpha.3 composes it with surrealkit.
+Each alpha is one commit on `v1-effect`, squash-merged from a pull request in this fork, and tagged `v1-effect-alpha.N`. alpha.0 was the setup: surqlize on the surrealdb 3.0 client. alpha.1 makes it usable and adoptable. alpha.2 puts Effect at its heart. alpha.3 composes it with surrealkit and brings the ORM's open work onto the 3.0 core.
 
 ✅ done · 🟡 in part · ⬜ to do
 
@@ -61,21 +61,24 @@ alpha.1's `surqlize/effect` is a wrapper over a Promise core. In alpha.2 the cor
 
 Done when no `async`, `await` or `new Promise` remains outside the Promise facade and the framework bindings, and every test passes through both entries.
 
-## 1.0.0-alpha.3: composing with surrealkit
+## 1.0.0-alpha.3: composing with surrealkit, and the ORM's open work
 
-It depends on `effect-surrealkit` running on the surrealdb 3.0 SDK. That means:
-- its client and test kit on the 3.0 client and `NodeEngine.layer`;
-- its mapper emitting the SDK's statement protocol itself;
-- its peer ranges on `^3.0.0-alpha`.
+- ✅ Composition with surrealkit: `surqlize/surrealkit` builds surqlize's tables from the module effect-surrealkit generates, so the schema lives once, in SurrealKit's `.surql` ([v1/COMPOSITION.md](COMPOSITION.md)). `layer()` puts effect-surrealkit's client on the SDK's layer, and inside `db.transaction()` its statements and surqlize's queries commit or are cancelled together, on both APIs. It runs on effect-surrealkit 1.0.0-rc.3, surrealkit's release on the surrealdb 3.0 SDK.
+- ✅ A generated module's own create input passes to `.content()` as it is. A write takes readonly arrays, tuples and sets at any depth: each type's `accept` is its `infer` with those readonly, and `.content()`, `.set()`, `.merge()` and `.replace()` are typed by it. A read and `parse()` still give mutable ones.
+- ✅ `.withFetch()`: a relation's records fetched with the query that reaches them, typed by what is fetched ([surrealdb/surqlize#107](https://github.com/surrealdb/surqlize/issues/107)).
+- ✅ Model helpers: a table bound to a class, with the class's queries and methods ([surrealdb/surqlize#106](https://github.com/surrealdb/surqlize/pull/106)).
+- ✅ Computed fields in schema statements and migrations, those written as raw SurrealQL included ([surrealdb/surqlize#108](https://github.com/surrealdb/surqlize/issues/108), [#117](https://github.com/surrealdb/surqlize/pull/117)).
+- ✅ The migrator reads `IN` and `INSIDE`, a parenthesised `THROW` and a field named `permissions` the way the server writes them ([surrealdb/surqlize#116](https://github.com/surrealdb/surqlize/pull/116)).
+- ✅ Rolling back a changed field restores its stored definition with `OVERWRITE`, as for a computed field: SurrealDB 3.3.4 refuses a plain `DEFINE FIELD` on a field that exists.
+- ✅ Record access that verifies an external JWT ([surrealdb/surqlize#115](https://github.com/surrealdb/surqlize/pull/115)).
+- ✅ SurrealDB 3.0.x: a record selected by its id inside the batch or transaction that wrote it comes back without its `id`. Work around it in the renderer, or document it, so 3.0.x users are not surprised.
+- ✅ SurrealDB 3.0.x: a sorted query that returns an object is refused ("Missing order idiom"), and 3.0 to 3.2 refuse one sorted by a field it does not return. Each sort key is selected under an alias and omitted, so it sorts on every version, by an expression too.
+- ✅ TypeScript 7: the five README examples it rejects compile there too.
 
-The steps here:
-- ⬜ One source of truth for the schema: decide, and record, whether surrealkit's generated schema becomes surqlize's tables, or surqlize reads surrealkit's descriptors.
-- ⬜ surrealkit's statements and surqlize's queries in one transaction, composed as layers in the Effect core.
+Where an item builds on an open pull request upstream, its work is brought onto the 3.0 core and its author is credited in the commit.
 
 ## Later
 
-- ⬜ SurrealDB 3.0.x: inside a batch or transaction, a record selected by its id right after it was written there comes back without its `id`; whole-table selects keep it. Document it, or work around it in the renderer, as 3.0.x users still need.
-- ⬜ The open work upstream: model helpers, `.withFetch()`, computed fields in migrations, record JWT access and the migrator fixes, brought onto `v1-effect` as each lands.
 
 ## Building alpha.1
 

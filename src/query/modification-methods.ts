@@ -119,29 +119,48 @@ type OptionalOnCreate<F extends AbstractType> = F extends HasDefault
 		: false;
 
 /**
- * Input for creating a record: every field except `id`. Fields that carry a
- * `.default()` (or are `option<…>`) are optional.
+ * Which side of a type: `"infer"`, the value a read gives, or `"accept"`, the
+ * value a write takes, where an array or a set may also be readonly.
  */
-export type CreateInput<T extends ObjectType> = {
+export type ValueSide = "infer" | "accept";
+
+/**
+ * Input for creating a record: every field except `id`. Fields that carry a
+ * `.default()` (or are `option<…>`) are optional. `Side` is `"infer"` for the
+ * data `parse()` returns, and `"accept"` for what a write takes, so a readonly
+ * value (a generated module's create input, say) passes to `.content()`.
+ */
+export type CreateInput<
+	T extends ObjectType,
+	Side extends ValueSide = "infer",
+> = {
 	[K in Exclude<
 		keyof T["schema"],
 		"id" | ComputedKeys<T["schema"]>
 	> as OptionalOnCreate<T["schema"][K]> extends true
 		? never
-		: K]: T["schema"][K]["infer"];
+		: K]: T["schema"][K][Side];
 } & {
 	[K in Exclude<
 		keyof T["schema"],
 		"id" | ComputedKeys<T["schema"]>
 	> as OptionalOnCreate<T["schema"][K]> extends true
 		? K
-		: never]?: T["schema"][K]["infer"];
+		: never]?: T["schema"][K][Side];
 } & {};
 
-/** The record a write may supply: `E["infer"]` without its computed fields. */
-export type WriteData<E extends AbstractType> = E extends ObjectType
-	? Omit<E["infer"], ComputedKeys<E["schema"]>>
-	: E["infer"];
+/**
+ * The record a write may supply: the schema's fields without the computed
+ * ones. The members of a linked class (its methods, the model helpers) are
+ * not data, so they are left out. `Side` is as for {@link CreateInput}.
+ */
+export type WriteData<
+	E extends AbstractType,
+	Side extends ValueSide = "infer",
+> =
+	E extends ObjectType<infer Fields extends Record<string, AbstractType>>
+		? Omit<ObjectType<Fields>[Side], ComputedKeys<Fields>>
+		: E[Side];
 
 export type JsonPatchOp =
 	| { op: "add"; path: string; value: unknown }

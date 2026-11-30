@@ -70,21 +70,22 @@ surqlize 1.0 and the `surrealdb` 3.0 SDK are not on npm. Each installs from git,
 
 | Package | From |
 | --- | --- |
-| `surqlize` | `github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1` |
-| `surrealdb` | `github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2` |
+| `surqlize` | `github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3` |
+| `surrealdb` | `github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4` |
 | `effect` | npm, `^4.1.7` |
-| `@surrealdb/node`, the embedded engine, if you use it | `github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b` |
+| `@surrealdb/node`, the embedded engine, if you use it | `github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585` |
 | `@surrealdb/node-native`, the engine's native addon | npm, `^4.0.0` |
+| `effect-surrealkit`, for `surqlize/surrealkit`, if you use it | `github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.3` |
 
 ### Bun
 
 ```bash
-bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1 \
-  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2 \
+bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3 \
+  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4 \
   effect@^4.1.7
 
 # The embedded engine, if you use it
-bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b \
+bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585 \
   @surrealdb/node-native@^4.0.0
 ```
 
@@ -100,10 +101,10 @@ packages:
 
 catalogs:
   surreal:
-    surqlize: github:benpsnyder/surqlize#surqlize-1.0.0-alpha.1
-    surrealdb: github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.2
+    surqlize: github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3
+    surrealdb: github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4
     effect: ^4.1.7
-    "@surrealdb/node": github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b
+    "@surrealdb/node": github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585
     "@surrealdb/node-native": ^4.0.0
 ```
 
@@ -204,7 +205,7 @@ type Result = t.infer<typeof query>;
 `@surrealdb/node` runs SurrealDB inside your process, in Node.js 22.19 or later, Bun or Deno, with no server. In the 3.0 client an engine is a transport layer: put `Surreal.layer` on `NodeEngine.layer({ storage })` and connect that layer. `@surrealdb/node-native` is the engine itself; 4.0.1 embeds SurrealDB 4.0.1, and installs its platform's build with no build step.
 
 ```bash
-bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-d337d2dd559b @surrealdb/node-native@4.0.1
+bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585 @surrealdb/node-native@4.0.1
 ```
 
 ```typescript
@@ -364,7 +365,19 @@ await db.create("user").set({ first: "Ada", last: "Lovelace" });
 await db.create("user").set({ fullName: "x" }); // type error
 ```
 
-The field must exist in the database before it can be read. Create it with `db.defineComputed()` (all tables, or pass table names), or put the statements from `user.computedStatements(db)` into a migration:
+An expression the query builder cannot write is given as raw SurrealQL with `expr()`:
+
+```typescript
+import { expr, table, t } from "surqlize";
+
+const member = table("member", { grants: t.array(t.string()) }).computed(
+  "permissions",
+  t.array(t.string()),
+  expr("array::distinct($this.grants)"),
+);
+```
+
+The field must exist in the database before it can be read. The migrator defines it with the table's other fields, after them: it creates it, redefines it with `OVERWRITE` when its expression changes, restores the old one on rollback, and removes it under `removeMissing` once the schema drops it. `generateSchema(db)` and `defineSchema(user)` include it too. To define computed fields on their own, run `db.defineComputed()` (all tables, or pass table names):
 
 ```typescript illustrative
 await db.defineComputed();
@@ -375,6 +388,7 @@ Notes:
 
 - The `db` passed to the expression is untyped, because the tables are registered after they are defined. Annotate the parameter (`db: Orm<[typeof post]>`) to type the tables it queries.
 - Tables read by an expression must exist when a record is read, and the expression is inlined into the `DEFINE` statement, so it cannot use query parameters.
+- The migrator renders an expression against the tables it is given, so a migration that includes a table with a computed field includes the tables its expression queries.
 
 ### Linking a class to a table
 
@@ -418,9 +432,51 @@ fields declared in the table plus the instance type of the class. Notes:
   their own enumerable properties; getters and methods are not stored.
 - Hydration also applies to rows resolved by `.fetch()`, each with its own class.
   Queries with a `.return()` projection return plain objects.
-- Helpers that issue queries themselves (such as `this.update()` or static
-  `findByEmail()` methods) are not provided: write them against your `db`
-  instance, e.g. `db.select("user").where(...)`.
+- A class with a static `hydrate()` builds its own instances from each row,
+  so its constructor and private fields run as usual.
+
+#### Model helpers
+
+A class can query through the ORM that read it. Extend the base class that
+`table.model()` gives, bind the subclass with `attach()`, and take it from the
+ORM with `db.model(tb)`: its static `select`, `create`, `insert`, `update`,
+`upsert` and `delete` run on that ORM, and each record it reads can
+`select()`, `update()` and `delete()` itself and reach the ORM as `$orm`. The
+ORM is kept beside the record, never on it, so it is not written back. The
+class of `table.model()` keeps `$orm`, `select`, `update` and `delete` for
+these helpers: a table with a field of one of those names cannot take it.
+
+```typescript illustrative
+import { type HydrationInput, orm, t, table } from "surqlize";
+
+const user = table("user", { name: t.string(), email: t.string() });
+
+class User extends user.model() {
+  static hydrate(record: HydrationInput<typeof user.schema>) {
+    return Object.assign(new User(), record);
+  }
+
+  rename(name: string) {
+    return this.update().set({ name });
+  }
+
+  static findByEmail(email: string) {
+    return this.select().where((row) => row.email.eq(email));
+  }
+}
+
+const db = orm(surreal, user.attach(User));
+const Users = db.model("user");
+
+const [ada] = await Users.findByEmail("ada@example.com");
+await ada?.rename("Ada Lovelace");
+```
+
+Call static queries on `db.model("user")`, not on `User`: the class itself is
+bound to no ORM, and its statics throw an `OrmError` that says so. With
+`surqlize/effect`, `db.model(tb)` builds the same queries, and they run, with
+those of the records it reads, through `db.execute(...)`. A model fetches what
+its table's `withFetch()` names.
 
 ### Edges and graph relations
 
@@ -625,7 +681,9 @@ const objectSort = db.select("user")
 
 SurrealQL only sorts by a field path, so a callback that returns anything else (a function call, an operator, a standalone function) is sorted through an alias. The query selects `*` plus the expression as `__order_N` and drops it again with `OMIT`, so the rows come back with exactly the fields you expect. Field-path callbacks and field names render as plain `ORDER BY` terms, as before.
 
-An expression sort cannot be combined with `.return()`: a returned object would have to carry the sort key, so that combination throws an `OrmError` when the query is built. Compute the value in `.return()` and sort the results in your code, or sort by a field.
+A sorted query that returns an object sorts the same way: each sort key, a field or an expression, is selected under an alias beside the object's fields and dropped with `OMIT`, so the rows are sorted by the stored row and come back as the object alone. That holds on every supported server: SurrealDB 3.0.x refuses `ORDER BY` on a `SELECT VALUE { … }` projection, and 3.0 to 3.2 refuse to sort a field list by a field it does not select.
+
+A `.return()` of a single value (`.return((user) => user.email)`) is a `VALUE` projection, which has nowhere to put an alias: sorting it by an expression throws an `OrmError` when the query is built, and SurrealDB 3.0.x refuses to sort it at all. Return an object, or sort the results in your code.
 
 #### Grouping with GROUP BY
 
@@ -689,6 +747,34 @@ purchases[0]!.in;               // RecordId<"user">  (left as a link)
 Record links wrapped in `option<…>` or `array<…>` are resolved too, so
 `fetch("tags")` on an `array<record<tag>>` field yields an array of full `tag`
 objects.
+
+A table or an edge can name the relations every select on it fetches with
+`.withFetch()`, nested paths included. Its selects and live queries fetch them
+and are typed so; `.fetch()` adds to them and `.withoutFetch()` drops them.
+What a `create`, `update`, `upsert`, `insert` or `relate` returns has them
+fetched too, and is typed so, while its input keeps taking record ids.
+SurrealDB 3 has no `FETCH` on a write, so surqlize selects from it:
+`SELECT * FROM (CREATE …) FETCH author`. A write with `.return("none")`,
+`.return("diff")` or a projection fetches nothing. A `.where()` sees the stored
+link, because SurrealDB filters before it fetches.
+
+```typescript illustrative
+const comment = table("comment", {
+  content: t.string(),
+  author: t.record("user"),
+  category: t.option(t.record("category")),
+}).withFetch("author", "author.org");
+
+const comments = await db.select("comment");   // each author a user, with its org
+await db.select("comment").fetch("category");  // author, author.org and category
+await db.select("comment").withoutFetch();     // author: RecordId<"user">
+
+const [created] = await db.create("comment").set({
+  content: "Hello",
+  author: new RecordId("user", "ada"),           // a write takes the id
+});
+created.author.name;                             // and returns the user
+```
 
 #### Splitting arrays with SPLIT
 
@@ -784,6 +870,8 @@ Only `.content()` requires the full record on `CREATE`: its input type is the ta
 | `.patch()` | Not checked at all | JSON Patch operations, with the `path` as a plain string |
 
 Use `.content()` when you want the compiler to enforce required fields. With [runtime validation](#runtime-validation) enabled, `.content()` is checked as a full record, `.set()` field by field, and `.patch()` is not checked.
+
+Each of them takes an array, a tuple or a set that is `readonly`, at any depth, so data declared `as const` or typed as deeply readonly is written as it is. What a read gives, and what `parse()` returns, keep their mutable arrays and sets.
 
 #### What a partial write returns
 
@@ -1221,6 +1309,48 @@ const viaOrm = await db.execute(adults); // typed as `await` of the query is
 
 The query's values are bound when it is built, so its statement takes no arguments. `decode` parses the answer as `await` does, and fails with a `QueryDecodeError` whose `cause` is what the parse threw. `classify` keeps a server failure as `await` reports it, but for the one a duplicated `surrealdb` install causes, which becomes a `DuplicateSurrealError`. As with `.prepare()`, `.signal()`, `.requestTimeout()` and `.retry()` are not carried over.
 
+## With surrealkit
+
+[SurrealKit](https://github.com/surrealdb/surrealkit) keeps a project's schema in `.surql` files, and effect-surrealkit emits a module of table descriptors from what the database holds once they are applied. `surqlize/surrealkit` builds surqlize tables from that module, so no field is written twice, and runs effect-surrealkit's statements and surqlize's queries in one transaction. It needs `effect-surrealkit` 1.0.0-rc.3 or later, an optional peer. Why the schema lives on SurrealKit's side: [v1/COMPOSITION.md](v1/COMPOSITION.md).
+
+```typescript illustrative
+import { orm } from "surqlize";
+import { fromStore, fromTable } from "surqlize/surrealkit";
+import { PersonTable, store } from "./generated/index.js";
+
+// every table of the module, by name
+const db = orm(surreal, fromStore(store));
+
+// one table, with the relations a select fetches
+const person = fromTable(PersonTable).withFetch("manager");
+```
+
+A generated field keeps its Effect Schema: a string its checks, a literal union its members, a record id its table and brand. A field with a `DEFAULT` may be left out of `.content()`, and one set by `VALUE` or `COMPUTED` is read-only. The module's own create input (`PersonCreate`), deeply readonly as generated, passes to `.content()` as it is. Tables from a module are queried with surqlize, never migrated by it: SurrealKit applies the schema, so do not pass them to `migrate()`, `defineSchema()` or `generateSchema()`.
+
+On the Effect API, `layer(surreal)` adds effect-surrealkit's `SurrealClient` to the SDK's layer, so both libraries run on one connection and session. Inside `db.transaction(body)`, the handle the body is given runs both: a surqlize query with `db.execute(query, tx)`, an effect-surrealkit statement with `tx.execute(statement, input)`. They commit together, or are cancelled together when either fails:
+
+```typescript illustrative
+import { Effect } from "effect";
+import { Surreal } from "surrealdb";
+import { orm } from "surqlize/effect";
+import { fromStore, layer } from "surqlize/surrealkit";
+import { createMember, store } from "./generated/index.js";
+
+const db = orm(fromStore(store));
+const live = layer(Surreal.layerWebSocket(url, { namespace, database, auth }));
+
+const enrol = db.transaction((tx) =>
+  Effect.gen(function* () {
+    yield* db.execute(db.create("member", "hopper").content(hopper), tx);
+    return yield* tx.execute(createMember, { member: lovelace });
+  }),
+);
+
+await Effect.runPromise(enrol.pipe(Effect.provide(live)));
+```
+
+On the Promise API the transaction's SDK handle does the same: `await tx.surreal.execute(createMember, [{ member: lovelace }])` beside `await tx.create(...)`.
+
 ## Batch
 
 Execute multiple queries as a single atomic operation in one round-trip. No intermediate results are available — all queries succeed or all fail together.
@@ -1308,6 +1438,8 @@ try {
 The transaction object (`tx`) has all the same query-builder methods as the main `db` instance — `select`, `create`, `insert`, `update`, `upsert`, `delete`, and `relate` — except `batch`, which is itself atomic and cannot be nested.
 
 To abandon the queries of a transaction when a request is aborted, use `tx.withSignal(signal)`. It returns a handle on the same transaction, so `commit()` and `cancel()` work on either. They are deliberately not bound to the signal: a request that is being abandoned cannot leave the outcome of a commit in doubt.
+
+On SurrealDB 3.0.x, a record written in a transaction or a batch has no `id` field when it is selected by its id later in the same transaction (`SELECT * FROM user:ada`), though a select of its table keeps it. `db.select(id)` and `db.select("user", "ada")` name the id in their projection, so they answer with it on every version. A `return()` projection or a `where()` that reads `id` of such a record still sees none there; select it from its table on 3.0.x.
 
 ## Live queries
 

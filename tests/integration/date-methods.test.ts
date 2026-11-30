@@ -21,8 +21,7 @@ describe("date methods against a live server", () => {
 		},
 	});
 
-	// SurrealDB 3.0.5 rejects ORDER BY on a field the projection does not select,
-	// so the rows are looked up by id instead of sorted.
+	// The rows are looked up by id, so a check does not depend on their order.
 	const rowFor = <R extends { id: { toString(): string } }>(
 		rows: R[],
 		id: "event:a" | "event:b",

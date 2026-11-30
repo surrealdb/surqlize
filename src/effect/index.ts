@@ -57,6 +57,7 @@ import type { AnyConnection } from "../query/request";
 import {
 	type AnyTable,
 	type MappedTables,
+	type ModelRegistry,
 	Orm,
 	ormOver,
 	type SchemaMap,
@@ -76,11 +77,13 @@ export type { AnyQuery, OrmFailure, PlainOrmError, TransactionRegion };
 // biome-ignore lint/suspicious/noExplicitAny: a live query of any ORM and table
 export type AnyLiveQuery = LiveQuery<any, any, any, any, any>;
 
-/** The type of the values of a live query's events. */
-export type LiveValue<Q extends AnyLiveQuery> =
-	Q extends LiveQuery<infer _O, infer _C, infer _T, infer _E, infer V>
-		? V
-		: never;
+/**
+ * The type of the values of a live query's events: what it decodes a value to.
+ * Read from `decodeValue` rather than inferred from `LiveQuery`'s parameters,
+ * since inferring its ORM checks that ORM against `Orm` itself, which
+ * TypeScript 7 reports as infinitely circular (TS5114).
+ */
+export type LiveValue<Q extends AnyLiveQuery> = ReturnType<Q["decodeValue"]>;
 
 /**
  * What a query, a batch or a query of a transaction fails with: the SDK's
@@ -153,6 +156,12 @@ export class EffectOrm<T extends AnyTable[] = AnyTable[]> {
 	readonly relate: Orm<T>["relate"];
 	/** Wrap a value as an expression. See {@link Orm.value}. */
 	readonly value: Orm<T>["value"];
+	/**
+	 * The class bound to a table, its static queries built on this ORM's
+	 * builders. See {@link Orm.model}. Its queries, and those of the records it
+	 * reads, run with {@link EffectOrm.execute}.
+	 */
+	readonly model: ModelRegistry<T>["model"];
 
 	constructor(builders: Orm<T>) {
 		this.builders = builders;
@@ -165,6 +174,7 @@ export class EffectOrm<T extends AnyTable[] = AnyTable[]> {
 		this.delete = builders.delete.bind(builders);
 		this.relate = builders.relate.bind(builders);
 		this.value = builders.value.bind(builders);
+		this.model = builders.model.bind(builders) as ModelRegistry<T>["model"];
 	}
 
 	/** The registered tables, by name. */

@@ -4,11 +4,14 @@ import {
 	__display,
 	__type,
 	displayContext,
+	expr,
 	type Orm,
 	orm,
 	t,
 	table,
 } from "../../../src";
+import { schemaStatements } from "../../../src/schema/ddl/define";
+import { generateSchema } from "../../../src/schema/ddl/generate";
 import { testClient } from "../client";
 
 const client = await testClient();
@@ -83,6 +86,57 @@ describe("TableSchema.computed()", () => {
 		);
 		expect(postCount).toContain("$parent.id");
 		expect(postCount).not.toMatch(/\$_v\d/);
+	});
+
+	test("a raw SurrealQL expression renders without the ORM", () => {
+		const member = table("member", { grants: t.array(t.string()) }).computed(
+			"permissions",
+			t.array(t.string()),
+			expr(" array::distinct($this.grants) "),
+		);
+		expect(member.computedFields).toEqual(["permissions"]);
+		expect(member.computedStatements(db)).toEqual([
+			"DEFINE FIELD OVERWRITE permissions ON TABLE member COMPUTED array::distinct($this.grants)",
+		]);
+		expect(schemaStatements(member).map((s) => s.sql)).toEqual([
+			"DEFINE TABLE member TYPE NORMAL SCHEMAFULL;",
+			"DEFINE FIELD grants ON TABLE member TYPE array<string>;",
+			"DEFINE FIELD permissions ON TABLE member COMPUTED array::distinct($this.grants);",
+		]);
+	});
+
+	test("computed fields follow the table's other fields in its schema statements", () => {
+		const statements = schemaStatements(user, { tables: { post } });
+		expect(statements.map((s) => s.name)).toEqual([
+			"user",
+			"user.first",
+			"user.last",
+			"user.fullName",
+			"user.postCount",
+		]);
+		// Each once, as COMPUTED, and never as a typed field.
+		expect(statements[3]?.sql).toBe(
+			`DEFINE FIELD fullName ON TABLE user COMPUTED (string::concat($this.first, " ", $this.last));`,
+		);
+		expect(statements[4]?.sql).toStartWith(
+			"DEFINE FIELD postCount ON TABLE user COMPUTED (array::len(((SELECT VALUE",
+		);
+		expect(statements[4]?.sql).toContain("FROM post WHERE");
+	});
+
+	test("generateSchema defines each computed field once, with the schema's mode", () => {
+		const fields = (mode?: "if-not-exists") =>
+			generateSchema(db, { mode })
+				.statements.filter((s) => s.name.startsWith("user."))
+				.map((s) => s.sql);
+		expect(fields()).toEqual([
+			"DEFINE FIELD OVERWRITE first ON TABLE user TYPE string;",
+			"DEFINE FIELD OVERWRITE last ON TABLE user TYPE string;",
+			...user.computedStatements(db).map((sql) => `${sql};`),
+		]);
+		expect(fields("if-not-exists").at(-1)).toStartWith(
+			"DEFINE FIELD IF NOT EXISTS postCount ON TABLE user COMPUTED (",
+		);
 	});
 
 	test("a table without computed fields has no statements", () => {

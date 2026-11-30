@@ -91,6 +91,85 @@ describe("Spelling differences that mean nothing", () => {
 		).toBe(true);
 	});
 
+	test("IN is stored as INSIDE, and NOT IN as NOT INSIDE", () => {
+		expect(
+			equivalent(
+				"DEFINE FUNCTION fn::can($cap: string) -> bool { RETURN $cap IN $auth.caps OR $cap NOT IN $auth.denied; };",
+				"DEFINE FUNCTION fn::can($cap: string) -> bool { RETURN $cap INSIDE $auth.caps OR $cap NOT INSIDE $auth.denied; } PERMISSIONS FULL",
+			),
+		).toBe(true);
+	});
+
+	test("NOT IN is stored as one word, NOTINSIDE, from 3.3", () => {
+		expect(
+			equivalent(
+				"DEFINE FUNCTION fn::can($cap: string) -> bool { RETURN $cap IN ['a'] OR $cap NOT IN ['b']; };",
+				"DEFINE FUNCTION fn::can($cap: string) -> bool { RETURN $cap INSIDE ['a'] OR $cap NOTINSIDE ['b'] } PERMISSIONS FULL",
+			),
+		).toBe(true);
+	});
+
+	test("a THROW used as a value reads back parenthesised", () => {
+		expect(
+			equivalent(
+				"DEFINE ACCESS a ON DATABASE TYPE RECORD AUTHENTICATE { RETURN $u ?? THROW 'No active session'; } DURATION FOR TOKEN 1h, FOR SESSION 1h;",
+				"DEFINE ACCESS a ON DATABASE TYPE RECORD AUTHENTICATE { RETURN $u ?? (THROW 'No active session'); } DURATION FOR TOKEN 1h, FOR SESSION 1h",
+			),
+		).toBe(true);
+	});
+
+	test("a field named permissions is not taken for the PERMISSIONS clause", () => {
+		expect(
+			equivalent(
+				"DEFINE FIELD permissions ON TABLE member COMPUTED array::sort($this.grants);",
+				"DEFINE FIELD permissions ON member COMPUTED array::distinct($this.grants) PERMISSIONS FULL",
+			),
+		).toBe(false);
+		expect(
+			equivalent(
+				"DEFINE FIELD permissions ON TABLE member COMPUTED array::sort($this.grants);",
+				"DEFINE FIELD permissions ON member COMPUTED array::sort($this.grants) PERMISSIONS FULL",
+			),
+		).toBe(true);
+	});
+
+	test("a COMPUTED expression is stored without the parentheses around it", () => {
+		// The stored forms are SurrealDB 3.3.4's.
+		expect(
+			equivalent(
+				`DEFINE FIELD fullName ON TABLE user COMPUTED (string::concat($this.first, " ", $this.last));`,
+				"DEFINE FIELD fullName ON user COMPUTED string::concat($this.first, ' ', $this.last) PERMISSIONS FULL",
+			),
+		).toBe(true);
+		expect(
+			equivalent(
+				"DEFINE FIELD c ON TABLE m COMPUTED ((SELECT VALUE id FROM post));",
+				"DEFINE FIELD c ON m COMPUTED (SELECT VALUE id FROM post) PERMISSIONS FULL",
+			),
+		).toBe(true);
+		expect(
+			equivalent(
+				"DEFINE FIELD n ON TABLE user COMPUTED (array::len(((SELECT VALUE $this.id FROM post WHERE $this.author = $parent.id))));",
+				"DEFINE FIELD n ON user COMPUTED array::len((SELECT VALUE $this.id FROM post WHERE $this.author = $parent.id)) PERMISSIONS FULL",
+			),
+		).toBe(true);
+	});
+
+	test("parentheses that group part of a COMPUTED expression still count", () => {
+		expect(
+			equivalent(
+				"DEFINE FIELD n ON TABLE m COMPUTED ($this.a + 1) * 2;",
+				"DEFINE FIELD n ON m COMPUTED $this.a + 1 * 2 PERMISSIONS FULL",
+			),
+		).toBe(false);
+		expect(
+			equivalent(
+				"DEFINE FIELD n ON TABLE m COMPUTED (($this.a + 1) * 2);",
+				"DEFINE FIELD n ON m COMPUTED ($this.a + 1) * 2 PERMISSIONS FULL",
+			),
+		).toBe(true);
+	});
+
 	test("an apostrophe inside a literal is left alone", () => {
 		// Rewriting quotes around a string containing one would change it
 		expect(

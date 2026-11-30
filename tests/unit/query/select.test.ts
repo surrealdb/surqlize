@@ -43,6 +43,39 @@ describe("SELECT queries", () => {
 		expect(Object.values(ctx.variables)).toContainEqual(new Table("user"));
 	});
 
+	// SurrealDB 3.0.x drops `id` from a record selected by its id inside the
+	// transaction that wrote it, so the id is named again as `id`.
+	test("a record selected by its id names that id again", () => {
+		const ctx = displayContext();
+		expect(db.select("user", "ada")[__display](ctx)).toBe(
+			"(SELECT *, $_v0 AS id FROM $_v0)",
+		);
+		expect(ctx.variables._v0).toEqual(new RecordId("user", "ada"));
+		expect(
+			db
+				.select(new RecordId("user", "ada"))
+				.only()
+				[__display](displayContext()),
+		).toBe("(SELECT *, $_v0 AS id FROM ONLY $_v0)");
+		expect(
+			db
+				.select("user", "ada")
+				.orderBy(($) => math.mean($.tags.len()))
+				[__display](displayContext()),
+		).toBe(
+			"(SELECT *, $_v0 AS id, math::mean(array::len($this.tags)) AS __order_0 OMIT __order_0 FROM $_v0 ORDER BY __order_0)",
+		);
+		expect(db.select("user")[__display](displayContext())).toBe(
+			"(SELECT * FROM $_v0)",
+		);
+		expect(
+			db
+				.select("user", "ada")
+				.return(($) => $.age)
+				[__display](displayContext()),
+		).not.toContain("AS id");
+	});
+
 	test("generates SELECT with WHERE", () => {
 		const query = db.select("user").where(($this) => $this.age.gt(18));
 		const ctx = displayContext();

@@ -1,3 +1,4 @@
+import type { Effect } from "effect";
 import {
 	type ApiFailure,
 	type ApiInvokeFields,
@@ -112,8 +113,11 @@ type Exactly<O, Options> = Options &
 	NoIndexSignature<O> &
 	OnlyKeysOf<O, Options & CallOptions>;
 
-/** Work that needs no service: a value, or a tagged failure. */
-type PlainWork<A> = Ok<A> | Err<Tagged>;
+/**
+ * Work that needs no service: a value, a tagged failure, or an Effect that
+ * needs nothing, as a statement of effect-surrealkit binds and decodes.
+ */
+type PlainWork<A> = Ok<A> | Err<Tagged> | Effect.Effect<A, Tagged, never>;
 
 /**
  * The queries an {@link Orm} sends, on a connection or inside a transaction:

@@ -70,3 +70,77 @@ describe("orderBy with a field-path callback", () => {
 		expect(rows.map((r) => r.name.first)).toEqual(["Alice", "Bob", "Charlie"]);
 	});
 });
+
+/**
+ * A sorted query that returns an object selects each sort key under an alias
+ * and omits it again: SurrealDB 3.0.x refuses ORDER BY on `SELECT VALUE { … }`,
+ * and 3.0 to 3.2 refuse a field list that does not select the sort key.
+ */
+describe("orderBy beside a returned object", () => {
+	const getTestDb = withTestDb({
+		setup: async ({ surreal }) => {
+			await seedTestData(surreal);
+		},
+	});
+
+	test("sorts by a field the object selects", async () => {
+		const { db } = getTestDb();
+		const rows = await db
+			.select("user")
+			.where((u) => u.age.gt(0))
+			.orderBy("age")
+			.return((u) => ({ email: u.email, age: u.age }));
+
+		expect(rows.map((r) => r.age)).toEqual([25, 30, 35]);
+		expect(Object.keys(rows[0] ?? {}).sort()).toEqual(["age", "email"]);
+	});
+
+	test("sorts by a field the object does not select, and returns only the object", async () => {
+		const { db } = getTestDb();
+		const rows = await db
+			.select("user")
+			.orderBy((u) => u.name.last, "DESC")
+			.return((u) => ({ email: u.email }));
+
+		expect(rows).toEqual([
+			{ email: "alice@example.com" },
+			{ email: "bob@example.com" },
+			{ email: "charlie@example.com" },
+		]);
+	});
+
+	test("sorts by the stored field when the object renames it", async () => {
+		const { db } = getTestDb();
+		const rows = await db
+			.select("user")
+			.return((u) => ({ years: u.age }))
+			.orderByNumeric("age", "DESC")
+			.limit(2);
+
+		expect(rows).toEqual([{ years: 35 }, { years: 30 }]);
+	});
+
+	test("sorts by an expression", async () => {
+		const { db } = getTestDb();
+		const rows = await db
+			.select("user")
+			.orderBy((u) => u.email.len(), "DESC")
+			.return((u) => ({ first: u.name.first }));
+
+		expect(rows.map((r) => r.first)).toEqual(["Charlie", "Alice", "Bob"]);
+	});
+
+	test("sorts what it fetches", async () => {
+		const { db } = getTestDb();
+		const rows = await db
+			.select("post")
+			.fetch("author")
+			.orderBy("title", "DESC")
+			.return((p) => ({ title: p.title, author: p.author }));
+
+		expect(rows.map((r) => [r.title, r.author.name.first])).toEqual([
+			["Second Post", "Bob"],
+			["First Post", "Alice"],
+		]);
+	});
+});

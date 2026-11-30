@@ -19,6 +19,7 @@ import {
 	type TableDdl,
 	type TablePermissions,
 } from "./ddl/table-ddl";
+import type { FetchMark, TableFetchPaths } from "./table";
 /** A record mapping field names (excluding `id`, `in`, `out`) to their type definitions. */
 export type EdgeFields = Record<
 	Exclude<string, "id" | "in" | "out">,
@@ -70,6 +71,34 @@ export class EdgeSchema<
 
 	/** Schema metadata used to generate `DEFINE TABLE … TYPE RELATION`. */
 	readonly ddl: Readonly<TableDdl> = {};
+
+	/** The relation paths a select or write on this edge fetches by default; see {@link withFetch}. */
+	readonly defaultFetch: readonly string[] = [];
+
+	/**
+	 * Fetch these relations with every select on this edge and in what a RELATE
+	 * returns, as `TableSchema.withFetch` does for a table: `"in"`, `"out"`, or
+	 * a field of the edge that links a record.
+	 *
+	 * @example
+	 * ```ts
+	 * const wrote = edge("user", "wrote", "post", {}).withFetch("in");
+	 * ```
+	 */
+	withFetch<
+		const P extends TableFetchPaths<
+			Fd & { id: RecordType<Tb>; in: RecordType<From>; out: RecordType<To> }
+		>,
+	>(...paths: P[]): this & FetchMark<P> {
+		const next = Object.assign(
+			Object.create(Object.getPrototypeOf(this)),
+			this,
+		) as this & FetchMark<P>;
+		(next as { defaultFetch: readonly string[] }).defaultFetch = [
+			...new Set([...this.defaultFetch, ...paths]),
+		];
+		return next;
+	}
 
 	// An edge is immutable, so what it derives from its fields is built once.
 	private _fieldsCache?: Fd & {

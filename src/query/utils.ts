@@ -36,10 +36,11 @@ export function escapeIdiomPath(path: string): string {
 	return path.split(".").map(escapeIdent).join(".");
 }
 
+/** What `.set()` takes for a field: its value, or `+=` / `-=` of one. */
 export type SetValue<T extends AbstractType> =
-	| T["infer"]
-	| { "+=": T["infer"] }
-	| { "-=": T["infer"] };
+	| T["accept"]
+	| { "+=": T["accept"] }
+	| { "-=": T["accept"] };
 
 /**
  * Process SET data by normalizing operator objects.
