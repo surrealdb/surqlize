@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, crypto, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Crypto functions", () => {
 	const user = table("user", {
@@ -9,7 +11,7 @@ describe("Crypto functions", () => {
 		created: t.date(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("crypto.md5() generates crypto::md5", () => {
 		const query = db.select("user").return((user) => ({

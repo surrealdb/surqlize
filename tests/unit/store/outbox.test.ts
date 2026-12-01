@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Duration, RecordId, ServerError, Uuid } from "surrealdb";
+import { Duration, RecordId, SurrealThrownError, Uuid } from "surrealdb";
 import { applyOverlay, memoryStorage, type OutboxOp } from "../../../src";
 import { decode, encode } from "../../../src/store/codec";
 import { Outbox } from "../../../src/store/outbox";
@@ -25,7 +25,8 @@ function make(
 		acknowledge: (op) => {
 			acked.push(op);
 		},
-		isPermanent: (e) => e instanceof ServerError || e instanceof RangeError,
+		isPermanent: (e) =>
+			e instanceof SurrealThrownError || e instanceof RangeError,
 		isOnline: options.online ?? (() => true),
 		retry: { minMs: 5, maxMs: 20 },
 	});

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { count, math, orm, t, table, type_ } from "../../src";
-import { seedTestData } from "../helpers/db";
-import { withTestDb } from "./setup";
+import { atLeast, seedTestData, serverVersion } from "../helpers/db";
+import { SURREALDB_4_CHANGED, testUnless, withTestDb } from "./setup";
+
+const surreal4 = atLeast(await serverVersion(), 4, 0);
 
 const article = table("article", {
 	title: t.string(),
@@ -130,18 +132,21 @@ describe("GROUP BY, GROUP ALL and SPLIT with return()", () => {
 	});
 
 	describe("SPLIT", () => {
-		test("splits an array field into one row per element", async () => {
-			const { surreal } = getTestDb();
-			const db = orm(surreal, article, user);
-			const rows = await db
-				.select("article")
-				.split("tags")
-				.return((a) => ({ tag: a.tags, title: a.title }))
-				.execute();
+		testUnless(surreal4, SURREALDB_4_CHANGED.splitAlias)(
+			"splits an array field into one row per element",
+			async () => {
+				const { surreal } = getTestDb();
+				const db = orm(surreal, article, user);
+				const rows = await db
+					.select("article")
+					.split("tags")
+					.return((a) => ({ tag: a.tags, title: a.title }))
+					.execute();
 
-			const pairs = rows.map((r) => `${r.tag}:${r.title}`).sort();
-			expect(pairs).toEqual(["x:A", "y:A", "y:B", "z:C"]);
-		});
+				const pairs = rows.map((r) => `${r.tag}:${r.title}`).sort();
+				expect(pairs).toEqual(["x:A", "y:A", "y:B", "z:C"]);
+			},
+		);
 
 		test("splits with no projection, each row holding one element", async () => {
 			const { surreal } = getTestDb();
@@ -152,31 +157,37 @@ describe("GROUP BY, GROUP ALL and SPLIT with return()", () => {
 			expect(rows.map((r) => r.tags).sort()).toEqual(["x", "y", "y", "z"]);
 		});
 
-		test("splits after a WHERE clause", async () => {
-			const { surreal } = getTestDb();
-			const db = orm(surreal, article, user);
-			const rows = await db
-				.select("article")
-				.where((a) => a.rating.gte(4))
-				.split("tags")
-				.return((a) => ({ tag: a.tags }))
-				.execute();
+		testUnless(surreal4, SURREALDB_4_CHANGED.splitAlias)(
+			"splits after a WHERE clause",
+			async () => {
+				const { surreal } = getTestDb();
+				const db = orm(surreal, article, user);
+				const rows = await db
+					.select("article")
+					.where((a) => a.rating.gte(4))
+					.split("tags")
+					.return((a) => ({ tag: a.tags }))
+					.execute();
 
-			expect(rows.map((r) => r.tag).sort()).toEqual(["x", "y", "z"]);
-		});
+				expect(rows.map((r) => r.tag).sort()).toEqual(["x", "y", "z"]);
+			},
+		);
 
-		test("orders split rows by an expression, sorting through a hoisted alias that is dropped from the rows", async () => {
-			const { surreal } = getTestDb();
-			const articles = orm(surreal, article, user);
-			const rows = await articles
-				.select("article")
-				.split("tags")
-				.orderBy((a) => type_.float(a.rating), "ASC")
-				.execute();
+		testUnless(surreal4, SURREALDB_4_CHANGED.splitOrder)(
+			"orders split rows by an expression, sorting through a hoisted alias that is dropped from the rows",
+			async () => {
+				const { surreal } = getTestDb();
+				const articles = orm(surreal, article, user);
+				const rows = await articles
+					.select("article")
+					.split("tags")
+					.orderBy((a) => type_.float(a.rating), "ASC")
+					.execute();
 
-			// Ratings are 4, 4, 2 and 5 across the split rows: B first, then A twice, then C.
-			expect(rows.map((r) => r.title)).toEqual(["B", "A", "A", "C"]);
-			expect(rows.every((r) => !("__order_0" in r))).toBe(true);
-		});
+				// Ratings are 4, 4, 2 and 5 across the split rows: B first, then A twice, then C.
+				expect(rows.map((r) => r.title)).toEqual(["B", "A", "A", "C"]);
+				expect(rows.every((r) => !("__order_0" in r))).toBe(true);
+			},
+		);
 	});
 });

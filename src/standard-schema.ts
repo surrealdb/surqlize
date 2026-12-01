@@ -28,13 +28,6 @@ export type StandardIssue = {
 	readonly path?: readonly PropertyKey[];
 };
 
-declare module "./types/classes" {
-	interface AbstractType<T> {
-		/** See {@link StandardSchemaV1}. */
-		readonly "~standard": StandardSchemaProps<unknown, T>;
-	}
-}
-
 const SEGMENT = /([A-Za-z_][A-Za-z0-9_]*)|\[(\d+)\]|\[("(?:[^"\\]|\\.)*")\]/g;
 
 /** Turn an issue path such as `address.tags[0]` into `["address", "tags", 0]`. */

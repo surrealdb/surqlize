@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { Surreal } from "surrealdb";
-import { api, fn, orm, t, ValidationError } from "../../../src";
+import {
+	api,
+	fn,
+	orm,
+	type SurrealConnection,
+	t,
+	ValidationError,
+} from "../../../src";
 
 const add = fn("add", [t.number(), t.option(t.number())], t.number());
 const echo = api("/echo", {
@@ -20,12 +26,12 @@ function connection() {
 			return 3;
 		},
 		api: () => ({
-			invoke: async (path: string, req: unknown) => {
+			invoke: async (path: string, req: object) => {
 				sent.push({ path, req });
-				return { status: 200, body: { text: "hi" } };
+				return { ok: true, status: 200, headers: {}, body: { text: "hi" } };
 			},
 		}),
-	} as unknown as Surreal;
+	} as unknown as SurrealConnection;
 	return { surreal, sent };
 }
 
@@ -73,12 +79,9 @@ describe("db.run() argument validation", () => {
 
 	test("also validates inside a transaction", async () => {
 		const { surreal } = connection();
-		(surreal as unknown as Record<string, unknown>).beginTransaction =
-			async () => ({
-				...surreal,
-				commit: async () => {},
-				cancel: async () => {},
-			});
+		(surreal as unknown as Record<string, unknown>).withTransaction = (
+			body: (tx: unknown) => Promise<unknown>,
+		) => body(surreal);
 		const db = orm(surreal).validated();
 		await thrown(db.transaction((tx) => tx.run(add, ["x"] as never)));
 	});

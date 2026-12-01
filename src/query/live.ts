@@ -1,13 +1,22 @@
+import { Cause, Deferred, Effect, Exit, Fiber, Scope, Stream } from "effect";
 import {
-	type Expr,
+	BoundQuery,
+	type CallFailure,
+	type Capability,
 	type LiveAction,
-	LiveSubscriptionError,
+	type LiveEvent,
+	type LiveHandle,
+	LiveQueryId,
 	type RecordId,
-	type LiveMessage as SdkLiveMessage,
-	type LiveSubscription as SdkLiveSubscription,
+	Surreal,
+	SurrealCallTerminatedError,
+	SurrealConnectionUnavailableError,
+	type SurrealDecodeError,
+	SurrealLiveClosedError,
 	Table,
-	type Uuid,
+	Uuid,
 } from "surrealdb";
+import type { CallOptions } from "surrealdb/promise";
 import { OrmError } from "../error.ts";
 import type { Orm } from "../schema/orm.ts";
 import { type AbstractType, ObjectType, type RecordType } from "../types";
@@ -27,10 +36,13 @@ import {
 	type Workable,
 	type WorkableContext,
 } from "../utils/workable.ts";
+import { decoderOf } from "./abstract.ts";
 import type { JsonPatchOp } from "./modification-methods.ts";
 import { type WhereObject, whereFromObject } from "./object-filter.ts";
-import { withSdkDiagnosis } from "./request.ts";
+import { callOptions, diagnoseSdkError, sessionOf } from "./request.ts";
 import {
+	type DefaultEntry,
+	defaultFetchOf,
 	type FetchedSchema,
 	type FetchPaths,
 	resolveFetchObject,
@@ -86,7 +98,7 @@ function refuseSearchPredicate(condition: Workable, contextId: symbol): void {
  */
 export type LiveMessage<T> =
 	| {
-			action: Exclude<LiveAction, "KILLED">;
+			action: Exclude<LiveAction, "GAP">;
 			recordId: RecordId;
 			value: T;
 	  }
@@ -97,41 +109,288 @@ export type LiveMessage<T> =
 	  };
 
 /**
+ * How a live query's stream that failed has ended:
+ *
+ * - `killed`: the server ended the query, for example because its table was
+ *   removed. That is the final message.
+ * - `quiet`: a query that is not restarted ended with its connection, or the
+ *   client or the session closed under the stream: the SDK interrupts it, or
+ *   ends a restart that was waiting for a connection as closed.
+ * - `failed`: any other end.
+ */
+function endOf(cause: Cause.Cause<unknown>): "killed" | "quiet" | "failed" {
+	if (Cause.hasInterruptsOnly(cause)) return "quiet";
+	const error = Cause.squash(cause);
+	if (error instanceof SurrealLiveClosedError) {
+		if (error.reason === "killed") return "killed";
+		if (error.reason === "disconnected") return "quiet";
+		// A restart that was waiting for the connection, or for the answer to its
+		// LIVE SELECT, when the client closed.
+		if (
+			(error.cause instanceof SurrealConnectionUnavailableError ||
+				error.cause instanceof SurrealCallTerminatedError) &&
+			error.cause.reason === "closed"
+		)
+			return "quiet";
+	}
+	if (error instanceof DOMException && error.name === "AbortError")
+		return "quiet";
+	return "failed";
+}
+
+/**
+ * How a {@link LiveQuery} is registered (see {@link LiveQuery.plan}): through
+ * the SDK's `live`, on a table with the fields it takes, or by sending its
+ * `LIVE SELECT` and attaching to the id it answers.
+ */
+export type LivePlan =
+	| {
+			readonly managed: {
+				readonly resource: Table;
+				readonly fields: {
+					readonly restart: true;
+					readonly where?: BoundQuery;
+					readonly fetch?: readonly [string, ...string[]];
+					readonly select?: "diff";
+				};
+			};
+			readonly query: undefined;
+	  }
+	| { readonly managed: undefined; readonly query: BoundQuery };
+
+/** An {@link OrmError} of no more particular kind, typed by its tag. */
+type LiveOrmError = OrmError & { readonly _tag: "OrmError" };
+
+/** What registering a live query fails with. */
+export type LiveRegisterFailure = CallFailure | LiveOrmError;
+
+/**
+ * Register the live query `plan` describes on the `Surreal` service, in the
+ * scope: closing the scope kills it. A managed query is registered through the
+ * SDK's `live`, which registers it again after a reconnect; another is sent as
+ * its `LIVE SELECT`, and attached to by the id the server answers. With
+ * `decode`, each event's value is decoded by it.
+ */
+export function registerLive(
+	plan: LivePlan,
+): Effect.Effect<
+	LiveHandle<unknown>,
+	LiveRegisterFailure,
+	Surreal | Capability.Live | Scope.Scope
+>;
+export function registerLive<V>(
+	plan: LivePlan,
+	decode: (raw: unknown) => V,
+): Effect.Effect<
+	LiveHandle<V, SurrealDecodeError>,
+	LiveRegisterFailure,
+	Surreal | Capability.Live | Scope.Scope
+>;
+export function registerLive<V>(
+	plan: LivePlan,
+	decode?: (raw: unknown) => V,
+): Effect.Effect<
+	LiveHandle<unknown, SurrealDecodeError>,
+	LiveRegisterFailure,
+	Surreal | Capability.Live | Scope.Scope
+> {
+	return Effect.gen(function* () {
+		const db = yield* Surreal;
+		const decoder = decode === undefined ? undefined : decoderOf(decode);
+		if (plan.managed !== undefined) {
+			const { resource, fields } = plan.managed;
+			return decoder === undefined
+				? yield* db.live(resource, fields)
+				: yield* db.live(resource, { ...fields, decoder });
+		}
+		const [uuid] = yield* db.query(plan.query);
+		if (!(uuid instanceof Uuid)) {
+			return yield* Effect.fail(
+				new OrmError(
+					`LIVE SELECT answered ${typeof uuid}, not the id of a live query`,
+				) as LiveOrmError,
+			);
+		}
+		const id = LiveQueryId(uuid.toString());
+		return decoder === undefined
+			? yield* db.liveOf(id)
+			: yield* db.liveOf(id, { decoder });
+	});
+}
+
+/** A live query registered for the Promise API: its handle, and the scope that holds it. */
+export type LiveRegistration = {
+	readonly handle: LiveHandle<unknown, unknown>;
+	/** Closing it kills the query. */
+	readonly scope: Scope.Closeable;
+};
+
+/**
+ * Register `plan` in a scope of its own, which the Promise API's
+ * {@link LiveSubscription} closes to kill it. A failure closes the scope, and
+ * a registration the server refused fails with what the server said, rather
+ * than the SDK's `SurrealLiveClosedError` around it.
+ */
+export const registerScoped = (
+	plan: LivePlan,
+): Effect.Effect<
+	LiveRegistration & { readonly id: LiveQueryId },
+	unknown,
+	Surreal | Capability.Live
+> =>
+	Effect.gen(function* () {
+		const scope = yield* Scope.make();
+		const handle = yield* registerLive(plan).pipe(
+			Scope.provide(scope),
+			Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+		);
+		const id = yield* handle.id.current;
+		return { handle, scope, id };
+	}).pipe(
+		Effect.mapError((error: unknown) =>
+			error instanceof SurrealLiveClosedError && error.cause !== undefined
+				? error.cause
+				: error,
+		),
+	);
+
+/** What runs the core on a connection: the SDK's `runEffect` of a client or a session. */
+type EffectRunner = {
+	readonly runEffect: <A, E>(
+		program: Effect.Effect<A, E, Surreal | Capability.Live>,
+		options?: CallOptions,
+	) => PromiseLike<A>;
+};
+
+/**
  * A typed wrapper around a SurrealDB live subscription. Obtain one by awaiting a
  * {@link LiveQuery} (e.g. `const sub = await db.live("user")`).
  *
- * Notification values are mapped through the query's schema so handlers and
- * iteration receive fully-typed records.
+ * It is the Promise API over the core's live query, a `Stream` of its events
+ * held by a `Scope`: killing it closes the scope. Notification values are
+ * mapped through the query's schema so handlers and iteration receive
+ * fully-typed records.
  */
 export class LiveSubscription<T> {
+	#id: LiveQueryId;
+	#alive = true;
+	#killed: Promise<void> | undefined;
+	#unlisten: (() => void) | undefined;
+	readonly #registration: LiveRegistration;
+	/** Completed by {@link kill}, which ends every stream over the subscription. */
+	readonly #ended = Deferred.makeUnsafe<void>();
+	readonly #followIds: Fiber.Fiber<void> | undefined;
+	readonly #messages: Stream.Stream<LiveMessage<T>, unknown>;
+
 	constructor(
-		private readonly inner: SdkLiveSubscription<unknown>,
-		private readonly mapValue: (raw: unknown) => T,
-	) {}
+		registration: LiveRegistration,
+		mapValue: (raw: unknown) => T,
+		id: LiveQueryId,
+		private readonly managed: boolean,
+		signal?: AbortSignal,
+	) {
+		this.#registration = registration;
+		this.#id = id;
+		this.#messages = this.#messagesOf(registration.handle, mapValue);
+		// The SDK kills the query when the signal it was registered with aborts,
+		// such as that of a scope made with `withSignal()`. Nothing may be
+		// reading it to see the end, so the subscription ends here.
+		if (signal?.aborted) void this.kill();
+		else if (signal) {
+			const onAbort = () => void this.kill();
+			signal.addEventListener("abort", onAbort, { once: true });
+			this.#unlisten = () => signal.removeEventListener("abort", onAbort);
+		}
+		// A managed subscription is registered again after a reconnect, under a
+		// new id: follow it, so that `id` is the one the server knows now.
+		this.#followIds = managed
+			? Effect.runFork(
+					Stream.runForEach(registration.handle.id.changes, (next) =>
+						Effect.sync(() => {
+							this.#id = next;
+						}),
+					).pipe(Effect.ignore),
+				)
+			: undefined;
+	}
+
+	/** The messages of `handle`'s events: no gap, and the end as the last message. */
+	#messagesOf(
+		handle: LiveHandle<unknown, unknown>,
+		mapValue: (raw: unknown) => T,
+	): Stream.Stream<LiveMessage<T>, unknown> {
+		const changes = handle.events.pipe(
+			// A gap is a restart after a reconnect, not a change of a record.
+			Stream.filter(
+				(event): event is Extract<LiveEvent<unknown>, { id: RecordId }> =>
+					event.action !== "GAP",
+			),
+			Stream.mapEffect((event) =>
+				Effect.try({
+					try: (): LiveMessage<T> => ({
+						action: event.action,
+						recordId: event.id,
+						value: mapValue(event.value),
+					}),
+					catch: (error) => error,
+				}),
+			),
+		);
+		const ended = Stream.unwrap(
+			Effect.sync(() => {
+				this.#end();
+				return Stream.empty;
+			}),
+		);
+		return Stream.concat(changes, ended).pipe(
+			Stream.catchCause((cause) =>
+				Stream.unwrap(
+					Effect.sync((): Stream.Stream<LiveMessage<T>, unknown> => {
+						// Killed here: the stream the SDK interrupted is over, and nothing failed.
+						if (!this.#alive) return Stream.empty;
+						this.#end();
+						const end = endOf(cause);
+						if (end === "killed") return Stream.succeed({ action: "KILLED" });
+						if (end === "quiet") return Stream.empty;
+						return Stream.fail(Cause.squash(cause));
+					}),
+				),
+			),
+			Stream.interruptWhen(Deferred.await(this.#ended)),
+		);
+	}
 
 	/**
 	 * The id of the underlying live subscription. A managed subscription is
 	 * re-registered when the connection is re-established, which changes its id.
 	 */
-	get id(): Uuid {
-		return this.inner.id;
+	get id(): LiveQueryId {
+		return this.#id;
 	}
 
 	/**
 	 * Whether the subscription is still delivering notifications. It turns
 	 * `false` once the subscription is killed (by {@link kill}, by the server, or
-	 * by an aborted request scope) or its session goes away.
+	 * by an aborted signal) or its session goes away.
 	 */
 	get isAlive(): boolean {
-		return this.inner.isAlive;
+		return this.#alive;
 	}
 
 	/**
 	 * Whether the SDK re-registers this subscription after the connection drops
-	 * and reconnects. An unmanaged subscription ends silently instead.
+	 * and reconnects. An unmanaged subscription ends instead.
 	 */
 	get isManaged(): boolean {
-		return this.inner.isManaged;
+		return this.managed;
+	}
+
+	/**
+	 * The notifications, as a `Stream`: each change, and `KILLED` last when the
+	 * server ends the query. It ends when the subscription does.
+	 */
+	get messages(): Stream.Stream<LiveMessage<T>, unknown> {
+		return this.#alive ? this.#messages : Stream.empty;
 	}
 
 	/**
@@ -139,24 +398,23 @@ export class LiveSubscription<T> {
 	 * handler (it does not kill the subscription — use {@link kill} for that).
 	 */
 	subscribe(handler: (message: LiveMessage<T>) => void): () => void {
-		// A subscription that is no longer alive has nothing to deliver. Return a
-		// no-op without calling the SDK, whose `subscribe()` starts its loop in an
-		// async IIFE with no `catch`, and that loop rejects on a killed subscription.
-		if (!this.inner.isAlive) return () => {};
+		if (!this.#alive) return () => {};
 
-		const messages = this[Symbol.asyncIterator]();
 		let stopped = false;
-		(async () => {
-			for await (const message of { [Symbol.asyncIterator]: () => messages }) {
-				if (stopped) return;
-				handler(message);
-			}
-		})().catch((error: unknown) => {
-			// The stream ends with its subscription, and errors from a stream that is
-			// over are expected. An error while it is still alive is a real failure
-			// (a broken stream or a throwing handler), so it is rethrown rather than
-			// dropped, but outside this promise chain.
-			if (stopped || !this.inner.isAlive) return;
+		const fiber = Effect.runFork(
+			Stream.runForEach(this.#messages, (message) =>
+				Effect.sync(() => {
+					if (!stopped) handler(message);
+				}),
+			),
+		);
+		fiber.addObserver((exit) => {
+			// An error while the subscription is still wanted is a real failure (a
+			// broken stream or a throwing handler), so it is rethrown rather than
+			// dropped, but outside the fiber.
+			if (stopped || Exit.isSuccess(exit)) return;
+			if (Cause.hasInterruptsOnly(exit.cause)) return;
+			const error = Cause.squash(exit.cause);
 			queueMicrotask(() => {
 				throw error;
 			});
@@ -164,34 +422,37 @@ export class LiveSubscription<T> {
 
 		return () => {
 			stopped = true;
-			messages.return?.(undefined)?.catch(() => {});
+			Effect.runFork(Fiber.interrupt(fiber));
 		};
 	}
 
 	/** Async-iterate notifications: `for await (const msg of sub) { … }`. */
-	async *[Symbol.asyncIterator](): AsyncIterator<LiveMessage<T>> {
-		// Once the subscription is no longer alive nothing more is delivered, so
-		// iteration ends at once, as subscribe() does, rather than the SDK throwing.
-		if (!this.inner.isAlive) return;
-		for await (const message of this.inner) {
-			yield this.toMessage(message);
-		}
+	[Symbol.asyncIterator](): AsyncIterator<LiveMessage<T>> {
+		return Stream.toAsyncIterable(this.messages)[Symbol.asyncIterator]();
 	}
 
-	/** Map an SDK notification onto a {@link LiveMessage}, parsing its value. */
-	private toMessage(message: SdkLiveMessage<unknown>): LiveMessage<T> {
-		// KILLED carries no record, so there is nothing to parse.
-		if (message.action === "KILLED") return { action: "KILLED" };
-		return {
-			action: message.action,
-			recordId: message.recordId,
-			value: this.mapValue(message.value),
-		};
+	/** The subscription is over: it delivers nothing more. */
+	#end(): void {
+		if (!this.#alive) return;
+		this.#alive = false;
+		if (this.#followIds) Effect.runFork(Fiber.interrupt(this.#followIds));
+		this.#unlisten?.();
+		this.#unlisten = undefined;
 	}
 
-	/** Kill the live subscription and stop receiving updates. */
+	/**
+	 * Kill the live subscription and stop receiving updates. It never rejects:
+	 * a query whose connection is gone has ended with it.
+	 */
 	kill(): Promise<void> {
-		return this.inner.kill();
+		this.#end();
+		Deferred.doneUnsafe(this.#ended, Exit.void);
+		this.#killed ??= Effect.runPromise(
+			Scope.close(this.#registration.scope, Exit.void).pipe(
+				Effect.catchCause(() => Effect.void),
+			),
+		);
+		return this.#killed;
 	}
 }
 
@@ -213,7 +474,7 @@ export class LiveSubscription<T> {
  * is **managed** by the SDK: it is registered again when the connection drops
  * and reconnects (its `id` changes), so notifications keep flowing. A
  * `.return()` projection cannot be expressed that way and is **unmanaged**: it
- * goes silent after a reconnect, and `isAlive` stays `true`. Check
+ * ends when the connection drops, and `isAlive` turns `false`. Check
  * {@link LiveSubscription.isManaged}.
  *
  * @typeParam E - The per-record entry type.
@@ -224,7 +485,7 @@ export class LiveQuery<
 	O extends Orm,
 	C extends WorkableContext<O>,
 	T extends keyof O["tables"] & string,
-	E extends AbstractType = O["tables"][T]["schema"],
+	E extends AbstractType = DefaultEntry<O, T>,
 	V = E["infer"],
 > {
 	readonly [__ctx]: C;
@@ -251,6 +512,17 @@ export class LiveQuery<
 			this.tb = (subject[__type] as RecordType<T>).tb;
 		} else {
 			this.tb = String((subject as RecordId<T>).table) as T;
+		}
+
+		// The relations the table fetches by default (`table.withFetch()`).
+		const fetch = defaultFetchOf(orm, this.tb);
+		if (fetch.length > 0) {
+			this._fetch = fetch;
+			this._fetchResolvedType = resolveFetchObject(
+				resolveSubjectSchema(orm, this.tb),
+				fetch,
+				orm,
+			);
 		}
 	}
 
@@ -354,15 +626,17 @@ export class LiveQuery<
 	> {
 		// Reuse SelectQuery's resolved-schema logic so notification values are
 		// validated as the resolved records instead of expecting RecordIds.
+		// The paths add to those fetched already, the table's own included.
+		const paths = [...new Set([...(this._fetch ?? []), ...fields])];
 		const currentSchema =
 			this._entry?.[__type] ?? resolveSubjectSchema(this[__ctx].orm, this.tb);
 		const resolved =
 			currentSchema instanceof ObjectType
-				? resolveFetchObject(currentSchema, fields, this[__ctx].orm)
+				? resolveFetchObject(currentSchema, paths, this[__ctx].orm)
 				: undefined;
 
 		return this.derive((next) => {
-			next._fetch = fields;
+			next._fetch = paths;
 			if (resolved) next._fetchResolvedType = resolved;
 		}) as unknown as LiveQuery<
 			O,
@@ -460,70 +734,83 @@ export class LiveQuery<
 		return new Table(this.subject);
 	}
 
-	/** The filter as an SDK expression, which defines its own variables. */
-	private get managedFilter(): Expr | undefined {
+	/** The filter as a query of its own, with the variables it defines. */
+	private get managedFilter(): BoundQuery | undefined {
 		const filter = this._filter;
 		if (!filter) return undefined;
-		const contextId = this[__ctx].id;
-		return {
-			// Rendering only ever defines variables through `var`.
-			toSQL: (ctx) =>
-				filter[__display]({ var: ctx.def, variables: {}, contextId }),
-		};
+		const ctx = displayContext({ contextId: this[__ctx].id });
+		const text = filter[__display](ctx);
+		return new BoundQuery(text, ctx.variables);
 	}
 
-	/** Register a live query that the SDK keeps alive across reconnects. */
-	private async registerManaged(
-		resource: Table,
-	): Promise<SdkLiveSubscription<unknown>> {
-		let live = this[__ctx].orm.surreal.live<unknown>(resource);
-		const filter = this.managedFilter;
-		if (filter) live = live.where(filter);
-		if (this._fetch && this._fetch.length > 0) {
-			live = live.fetch(...this._fetch.map(escapeIdiomPath));
-		}
-		if (this._diff) live = live.diff();
-
-		try {
-			return await live;
-		} catch (error) {
-			// The SDK wraps a failed registration in a `LiveSubscriptionError` whose
-			// message ("failed to listen") hides what the server said, such as "the
-			// table does not exist". Surface the cause, as the unmanaged path does.
-			if (error instanceof LiveSubscriptionError && error.cause !== undefined) {
-				throw error.cause;
-			}
-			throw error;
-		}
-	}
-
-	/** Register the live query by hand and attach to it, without a restart. */
-	private async registerUnmanaged(): Promise<SdkLiveSubscription<unknown>> {
-		const ctx = displayContext();
-		const query = this[__display](ctx);
-		const { surreal } = this[__ctx].orm;
-
-		const [uuid] = await surreal.query<[Uuid]>(query, ctx.variables);
-		return surreal.liveOf(uuid);
-	}
-
-	/** Start the live query and resolve to a typed {@link LiveSubscription}. */
-	async execute(): Promise<LiveSubscription<V>> {
+	/**
+	 * How the live query is registered, without registering it: the table and
+	 * the options the SDK's `live` takes, when the SDK can keep it alive across
+	 * reconnects, and the `LIVE SELECT` to send by hand otherwise. The Promise
+	 * API and `surqlize/effect` both register it from this.
+	 */
+	plan(): LivePlan {
 		const resource = this.managedResource;
-		const { surreal } = this[__ctx].orm;
-		const inner = await withSdkDiagnosis(surreal, () =>
-			resource ? this.registerManaged(resource) : this.registerUnmanaged(),
-		);
-
-		const type = this.entry;
-		const diff = this._diff;
-		const mapValue = (raw: unknown): V => {
-			// DIFF yields JSON Patch arrays — pass them through unparsed.
-			if (diff) return raw as V;
-			return type.parse(raw) as V;
+		if (!resource) {
+			const ctx = displayContext();
+			const text = this[__display](ctx);
+			return { managed: undefined, query: new BoundQuery(text, ctx.variables) };
+		}
+		const filter = this.managedFilter;
+		const [first, ...rest] = (this._fetch ?? []).map(escapeIdiomPath);
+		return {
+			managed: {
+				resource,
+				fields: {
+					restart: true,
+					...(filter ? { where: filter } : {}),
+					...(first !== undefined ? { fetch: [first, ...rest] as const } : {}),
+					...(this._diff ? { select: "diff" as const } : {}),
+				},
+			},
+			query: undefined,
 		};
+	}
 
-		return new LiveSubscription<V>(inner, mapValue);
+	/**
+	 * A notification's value as the query's type. A `.diff()` query's JSON Patch
+	 * arrays pass through unparsed. Throws a {@link TypeParseError} when the
+	 * value does not fit.
+	 */
+	decodeValue(raw: unknown): V {
+		if (this._diff) return raw as V;
+		return this.entry.parse(raw) as V;
+	}
+
+	/**
+	 * Start the live query and resolve to a typed {@link LiveSubscription}. The
+	 * core registers it, on the ORM's own client or session through its
+	 * `runEffect`.
+	 */
+	execute(): Promise<LiveSubscription<V>> {
+		const { surreal, request } = this[__ctx].orm;
+		const call = callOptions(request);
+		const register = Effect.suspend(() => registerScoped(this.plan()));
+		let runner: EffectRunner;
+		try {
+			runner = sessionOf(surreal, "live()") as unknown as EffectRunner;
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		const managed = this.managedResource !== undefined;
+		return Promise.resolve(runner.runEffect(register, call)).then(
+			(registration) =>
+				new LiveSubscription<V>(
+					registration,
+					(raw) => this.decodeValue(raw),
+					registration.id,
+					managed,
+					call.signal,
+				),
+			(error: unknown) => {
+				throw diagnoseSdkError(surreal, error);
+			},
+		);
 	}
 
 	/**
@@ -535,10 +822,8 @@ export class LiveQuery<
 			const off = sub.subscribe(handler);
 			return () => {
 				off();
-				// The subscription is being discarded, so a failure to kill it (for
-				// example, the connection is already gone) is not worth an unhandled
-				// rejection: the server ends the live query with the connection.
-				sub.kill().catch(() => {});
+				// The subscription is being discarded; killing it never rejects.
+				void sub.kill();
 			};
 		});
 	}

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, set_, t, table } from "../../../src";
 import { functionTable } from "../../../src/functions";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Set functions", () => {
 	const user = table("user", {
@@ -9,7 +11,7 @@ describe("Set functions", () => {
 		roles: t.set(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("set_.difference() generates set::difference", () => {
 		const query = db.select("user").return((user) => ({
@@ -58,7 +60,7 @@ describe("set type functions", () => {
 		nums: t.set(t.int()),
 		list: t.array(t.string()),
 	});
-	const db = orm(new Surreal(), doc);
+	const db = orm(client, doc);
 
 	const render = (
 		build: Parameters<ReturnType<typeof db.select>["return"]>[0],

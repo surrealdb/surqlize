@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, type SurrealSession } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { orm, t, table } from "../../../src";
 
 const user = table("user", {
@@ -16,7 +17,7 @@ const rows = [alice, bob, carol];
 function mockDb(result: unknown[]) {
 	const surreal = {
 		query: async () => [result],
-	} as unknown as SurrealSession;
+	} as unknown as SurrealConnection;
 	return orm(surreal, user);
 }
 

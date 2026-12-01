@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { Schema } from "effect";
+import { RecordId } from "surrealdb";
 import {
 	and,
 	count,
@@ -11,6 +12,7 @@ import {
 	table,
 	ValidationError,
 } from "../../src";
+import type { TestSurreal } from "../helpers/db";
 import { withTestDb } from "./setup";
 
 /**
@@ -33,7 +35,7 @@ const tagged = edge("post", "tagged", "tag", {});
 
 const graphSchema = [user, post, tag, authored, tagged] as const;
 
-const seedGraph = async ({ surreal }: { surreal: Surreal }) => {
+const seedGraph = async ({ surreal }: { surreal: TestSurreal }) => {
 	await surreal.query(`
 		CREATE user:alice SET name = "Alice", age = 30, email = "alice@example.com";
 		CREATE user:bob SET name = "Bob", age = 25, email = "bob@example.com";
@@ -338,7 +340,7 @@ describe("README: option functions", () => {
 		bio: t.option(t.string()),
 	});
 	const getTestDb = withTestDb({
-		setup: async ({ surreal }: { surreal: Surreal }) => {
+		setup: async ({ surreal }: { surreal: TestSurreal }) => {
 			await surreal.query("DEFINE TABLE IF NOT EXISTS profile;");
 		},
 	});
@@ -693,7 +695,18 @@ describe("README: recursive traversal", () => {
 	});
 });
 
+/** The tables the selected database has. */
+async function storedTables(surreal: TestSurreal): Promise<string[]> {
+	const [info] = await surreal.query("INFO FOR DB;", {
+		decoder: Schema.Tuple([
+			Schema.Struct({ tables: Schema.Record(Schema.String, Schema.Unknown) }),
+		]),
+	});
+	return Object.keys(info.tables);
+}
+
 describe("README: runtime validation", () => {
+	const getTestDb = withTestDb({ perTest: true });
 	const user = table("user", {
 		name: t.string(),
 		age: t.number(),
@@ -702,7 +715,7 @@ describe("README: runtime validation", () => {
 	});
 
 	test("validated() reports every failing field before anything is sent", async () => {
-		const surreal = new Surreal();
+		const { surreal } = getTestDb();
 		const db = orm(surreal, user).validated();
 
 		const error = await db
@@ -732,6 +745,8 @@ describe("README: runtime validation", () => {
 			"address.city",
 			"tags[1]",
 		]);
+		// Nothing reached the server: the write would have made the table.
+		expect(await storedTables(surreal)).not.toContain("user");
 	});
 
 	test("safeParse and parse check data against the table without a database", () => {
@@ -764,7 +779,7 @@ describe("README: runtime validation", () => {
 	});
 
 	test("the path of a failing insert row is prefixed with its index", async () => {
-		const surreal = new Surreal();
+		const { surreal } = getTestDb();
 		const db = orm(surreal, user).validated();
 
 		const error = await db
@@ -783,6 +798,8 @@ describe("README: runtime validation", () => {
 		expect((error as ValidationError).issues.map((i) => i.path)).toEqual([
 			"[2].age",
 		]);
+		// Nothing reached the server, not even the valid rows.
+		expect(await storedTables(surreal)).not.toContain("user");
 	});
 
 	test("a computed field is read-only: supplying it is an issue", () => {
@@ -838,9 +855,7 @@ describe("README: per-query validation opt-out", () => {
 			.validated(false)
 			.return("none");
 
-		const stored = await surreal.select<{ name: unknown }>(
-			new RecordId("user", "unchecked"),
-		);
+		const stored = await surreal.select(new RecordId("user", "unchecked"));
 		expect(stored).toMatchObject({ name: 42 });
 	});
 });
@@ -867,9 +882,7 @@ describe("README: insert with an id, then ON DUPLICATE KEY UPDATE", () => {
 			})
 			.onDuplicate({ age: { "+=": 1 } });
 
-		const stored = await surreal.select<{ age: number }>(
-			new RecordId("user", "alice"),
-		);
+		const stored = await surreal.select(new RecordId("user", "alice"));
 		expect(stored).toMatchObject({ age: 31 });
 	});
 

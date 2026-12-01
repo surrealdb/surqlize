@@ -1,3 +1,4 @@
+import { computedFields, renderingOrmOver } from "../schema/ddl/computed";
 import {
 	type DefinableSchema,
 	type DefineOptions,
@@ -93,6 +94,11 @@ export function diff(
 	const render: DefineOptions = {
 		tables: Object.fromEntries(schemas.map((s) => [s.tb, s])),
 	};
+	// A computed field the query builder writes is rendered against the
+	// declared tables, the ones it can query.
+	if (schemas.some((s) => "computedFields" in s && s.computedFields.length)) {
+		render.orm = renderingOrmOver(schemas);
+	}
 
 	const entityChanges = diffEntities(entities, current, options);
 	drafts.push(...entityChanges.first);
@@ -316,19 +322,54 @@ function diffFields(
 				kind: "field.modify",
 				target: `${schema.tb}.${field.name}`,
 				up: [defineField(schema.tb, field, { ...render, overwrite: true })],
-				down: [`${stored};`],
+				// The stored definition, over the one this puts in its place.
+				down: [overwriteStored(stored)],
+			});
+		}
+	}
+
+	// A computed field reads the others, so it follows them.
+	const computed = computedFields(schema, render);
+	const overwrites = computedFields(schema, { ...render, overwrite: true });
+	for (const [index, field] of computed.entries()) {
+		const stored = current.fields[field.name];
+		if (!stored) {
+			changes.push({
+				kind: "field.create",
+				target: `${schema.tb}.${field.name}`,
+				up: [field.sql],
+				down: [`REMOVE FIELD ${field.name} ON TABLE ${schema.tb};`],
+			});
+		} else if (!same(field.sql, stored)) {
+			changes.push({
+				kind: "field.modify",
+				target: `${schema.tb}.${field.name}`,
+				up: [overwrites[index]?.sql ?? field.sql],
+				// The stored definition, over the one this puts in its place.
+				down: [overwriteStored(stored)],
 			});
 		}
 	}
 
 	if (!options.removeMissing) return changes;
 
-	const declaredNames = new Set(fields.map((f) => storedName(f.name)));
+	const declaredNames = new Set([
+		...fields.map((f) => storedName(f.name)),
+		...computed.map((f) => f.name),
+	]);
 	changes.push(
 		...removeUndeclaredFields(schema, current, declaredNames, renamedFrom),
 	);
 
 	return changes;
+}
+
+/**
+ * A field's stored definition, to restore over the one a migration put in its
+ * place: `DEFINE FIELD` fails on a field that exists, so it overwrites.
+ */
+function overwriteStored(stored: string): string {
+	return `${stored.replace(/^DEFINE FIELD /i, "DEFINE FIELD OVERWRITE ")};`;
 }
 
 /**
@@ -630,6 +671,9 @@ function defineSchemaStatements(
 	for (const field of definableFields(schema)) {
 		statements.push(defineField(schema.tb, field, render));
 	}
+	for (const field of computedFields(schema, render)) {
+		statements.push(field.sql);
+	}
 	for (const [name, index] of Object.entries(schema.ddl.indexes ?? {})) {
 		statements.push(defineIndex(schema.tb, { name, ...index }));
 	}
@@ -640,9 +684,15 @@ function defineSchemaStatements(
 	return statements;
 }
 
-/** The fields of a schema that are ours to define. */
+/**
+ * The fields of a schema that are ours to define with a type. A computed field
+ * has a statement of its own, from {@link computedFields}.
+ */
 function definableFields(schema: DefinableSchema): FlatField[] {
 	const declared = schema._fields;
+	const computed = new Set<string>(
+		"computedFields" in schema ? schema.computedFields : [],
+	);
 
 	return flattenFields(schema.fields).filter((field) => {
 		if (
@@ -651,6 +701,7 @@ function definableFields(schema: DefinableSchema): FlatField[] {
 		) {
 			return false;
 		}
+		if (computed.has(field.name.split(/[.[]/)[0] as string)) return false;
 		return !(field.name === "id" && !("id" in declared));
 	});
 }

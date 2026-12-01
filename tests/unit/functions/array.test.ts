@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Array functions", () => {
 	const user = table("user", {
@@ -9,7 +11,7 @@ describe("Array functions", () => {
 		scores: t.array(t.number()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("map() generates array::map", () => {
 		const query = db.select("user").return((user) => ({

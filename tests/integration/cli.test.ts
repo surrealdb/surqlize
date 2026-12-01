@@ -3,6 +3,11 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Schedule, Schema } from "effect";
+import { Database, isWebSocketUrl, Namespace } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+import { rootCredentials } from "../helpers/db";
+import { ENGINE_LACKS, serverDescribe } from "./setup";
 
 /**
  * The `surqlize` binary, driven as a user drives it.
@@ -18,6 +23,11 @@ import { join, resolve } from "node:path";
 
 const CLI = resolve(import.meta.dir, "../../dist/cli.js");
 const URL_ = process.env.SURREAL_URL ?? "ws://localhost:8000";
+
+/** The answer of `INFO FOR DB`, as far as these tests read it. */
+const DbInfo = Schema.Tuple([
+	Schema.Struct({ tables: Schema.Record(Schema.String, Schema.String) }),
+]);
 
 /** Result of running the CLI. */
 interface Run {
@@ -127,7 +137,7 @@ describe("Commands that need no database", () => {
 	});
 });
 
-describe("Typed permissions", () => {
+serverDescribe(ENGINE_LACKS.cli)("Typed permissions", () => {
 	test("a plan after a migration finds nothing to do", async () => {
 		await writeFile(
 			join(dir, "guarded.ts"),
@@ -181,7 +191,7 @@ export { user };
 	});
 });
 
-describe("The migration lifecycle", () => {
+serverDescribe(ENGINE_LACKS.cli)("The migration lifecycle", () => {
 	test("plan shows the statements without applying them", async () => {
 		const run = await sur("plan");
 
@@ -265,7 +275,7 @@ describe("The migration lifecycle", () => {
 	}, 20_000);
 });
 
-describe("Access keys", () => {
+serverDescribe(ENGINE_LACKS.cli)("Access keys", () => {
 	const KEY = "cli-signing-key-9120";
 
 	test("plan and migrate never print the key", async () => {
@@ -362,7 +372,7 @@ describe("init", () => {
  * lands on that one and not the default. Two servers is the only way to tell
  * the difference between selecting an environment and merely reporting one.
  */
-describe("Named environments", () => {
+serverDescribe(ENGINE_LACKS.cli)("Named environments", () => {
 	const SECOND_PORT = 18098;
 	const second = `ws://127.0.0.1:${SECOND_PORT}`;
 
@@ -462,18 +472,26 @@ export const widget = table("widget", { name: t.string() });
 
 	/** Whether `url` has the widget table in `database`. */
 	async function hasWidget(url: string, database: string): Promise<boolean> {
-		const { Surreal } = await import("surrealdb");
-		const surreal = new Surreal();
-
-		await surreal.connect(url, { reconnect: false });
-		await surreal.signin({ username: "root", password: "root" });
-		await surreal.use({ namespace: envNamespace, database });
-
-		const [info] =
-			await surreal.query<[{ tables: Record<string, string> }]>("INFO FOR DB;");
-		await surreal.close();
-
-		return "widget" in info.tables;
+		if (!isWebSocketUrl(url)) {
+			throw new Error(`Not a WebSocket address: ${url}`);
+		}
+		const surreal = await SurrealClient.connect(url, {
+			auth: rootCredentials,
+			// Never reconnect: a second server that went away is a failure here
+			reconnect: Schedule.recurs(0),
+		});
+		try {
+			// `use` creates a namespace and database the migration never reached, which a
+			// namespace and database given to `connect` must already be.
+			await surreal.use({
+				namespace: Namespace(envNamespace),
+				database: Database(database),
+			});
+			const [info] = await surreal.query("INFO FOR DB;", { decoder: DbInfo });
+			return "widget" in info.tables;
+		} finally {
+			await surreal.close();
+		}
 	}
 
 	test("config reports the environments the file defines", async () => {

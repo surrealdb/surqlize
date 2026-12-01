@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import {
 	__display,
 	displayContext,
@@ -9,6 +8,9 @@ import {
 	t,
 	table,
 } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("FunctionSchema", () => {
 	test("creates schema with name, params, and return type", () => {
@@ -50,7 +52,7 @@ describe("fn() factory", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("returns a callable with .schema property", () => {
 		const greet = fn("greet", [t.string()], t.string());

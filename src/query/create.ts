@@ -34,7 +34,13 @@ import {
 	type SetData,
 	type WriteData,
 } from "./modification-methods.ts";
+import type { DefaultEntry } from "./select.ts";
 import { validateWrite } from "./validate-input.ts";
+import {
+	displayFetchedWrite,
+	fetchedWriteRow,
+	writeFetchPaths,
+} from "./write-fetch.ts";
 import type {
 	FullWrite,
 	NoWrite,
@@ -57,8 +63,10 @@ export class CreateQuery<
 		E extends AbstractType = O["tables"][T]["schema"],
 		Only extends boolean = false,
 		W extends WriteShape = NoWrite,
+		/** The row the write returns, with the table's `withFetch()` relations resolved. */
+		FE extends AbstractType = DefaultEntry<O, T>,
 	>
-	extends Query<C, QueryResult<WriteRow<E, W, "create">, Only>>
+	extends Query<C, QueryResult<WriteRow<FE, W, "create">, Only>>
 	implements ModificationState
 {
 	readonly [__ctx]: C;
@@ -91,21 +99,26 @@ export class CreateQuery<
 		return this[__ctx].orm.tables[this.tb]!.schema as unknown as E;
 	}
 
-	get [__type](): QueryResult<WriteRow<E, W, "create">, Only> {
+	get [__type](): QueryResult<WriteRow<FE, W, "create">, Only> {
 		const schema =
 			this._return && typeof this._return !== "string"
 				? this._return[__type]
-				: this.schema;
+				: fetchedWriteRow(this[__ctx].orm, this.schema, this.fetchPaths());
 		return (this._only ? schema : t.array(schema)) as QueryResult<
-			WriteRow<E, W, "create">,
+			WriteRow<FE, W, "create">,
 			Only
 		>;
 	}
 
-	only(): CreateQuery<O, C, T, E, true, W> {
+	/** The relations the result fetches: the table's `withFetch()` paths. */
+	private fetchPaths(): string[] {
+		return writeFetchPaths(this[__ctx].orm, this.tb, this._return, false);
+	}
+
+	only(): CreateQuery<O, C, T, E, true, W, FE> {
 		return this.derive((next) => {
 			next._only = true;
-		}) as CreateQuery<O, C, T, E, true, W>;
+		}) as CreateQuery<O, C, T, E, true, W, FE>;
 	}
 
 	/**
@@ -114,30 +127,30 @@ export class CreateQuery<
 	 */
 	set<const D extends E extends ObjectType ? Partial<SetData<E>> : never>(
 		data: D & OrphanDottedKeys<D>,
-	): CreateQuery<O, C, T, E, Only, Written<W, "set", D>> {
+	): CreateQuery<O, C, T, E, Only, Written<W, "set", D>, FE> {
 		assertDottedRootsSupplied(data as Record<string, unknown>);
 		return this.derive((next) => {
 			applySet(next, data as Record<string, unknown>);
-		}) as unknown as CreateQuery<O, C, T, E, Only, Written<W, "set", D>>;
+		}) as unknown as CreateQuery<O, C, T, E, Only, Written<W, "set", D>, FE>;
 	}
 
 	content(
-		data: E extends ObjectType ? CreateInput<E> : E["infer"],
-	): CreateQuery<O, C, T, E, Only, FullWrite> {
+		data: E extends ObjectType ? CreateInput<E, "accept"> : E["accept"],
+	): CreateQuery<O, C, T, E, Only, FullWrite, FE> {
 		return this.derive((next) => {
 			applyContent(next, data);
 			// A full record is checked strictly: every field is there.
 			next._lenient = false;
-		}) as unknown as CreateQuery<O, C, T, E, Only, FullWrite>;
+		}) as unknown as CreateQuery<O, C, T, E, Only, FullWrite, FE>;
 	}
 
 	/** Merge fields into the record. Fields that are not merged are absent from the result. */
-	merge<const D extends Partial<WriteData<E>>>(
+	merge<const D extends Partial<WriteData<E, "accept">>>(
 		data: D,
-	): CreateQuery<O, C, T, E, Only, Written<W, "set", D>> {
+	): CreateQuery<O, C, T, E, Only, Written<W, "set", D>, FE> {
 		return this.derive((next) => {
 			applyMerge(next, data);
-		}) as unknown as CreateQuery<O, C, T, E, Only, Written<W, "set", D>>;
+		}) as unknown as CreateQuery<O, C, T, E, Only, Written<W, "set", D>, FE>;
 	}
 
 	patch(
@@ -148,7 +161,8 @@ export class CreateQuery<
 		T,
 		E,
 		Only,
-		{ keys: never; maybe: never; gone: never; mode: "patch" }
+		{ keys: never; maybe: never; gone: never; mode: "patch" },
+		FE
 	> {
 		return this.derive((next) => {
 			applyPatch(next, operations);
@@ -158,14 +172,15 @@ export class CreateQuery<
 			T,
 			E,
 			Only,
-			{ keys: never; maybe: never; gone: never; mode: "patch" }
+			{ keys: never; maybe: never; gone: never; mode: "patch" },
+			FE
 		>;
 	}
 
 	/** Replace the record. REPLACE does not apply defaults, so only the given fields are known. */
-	replace<const D extends Partial<WriteData<E>>>(
+	replace<const D extends Partial<WriteData<E, "accept">>>(
 		data: D,
-	): CreateQuery<O, C, T, E, Only, Written<NoWrite, "replace", D>> {
+	): CreateQuery<O, C, T, E, Only, Written<NoWrite, "replace", D>, FE> {
 		return this.derive((next) => {
 			applyReplace(next, data);
 		}) as unknown as CreateQuery<
@@ -174,7 +189,8 @@ export class CreateQuery<
 			T,
 			E,
 			Only,
-			Written<NoWrite, "replace", D>
+			Written<NoWrite, "replace", D>,
+			FE
 		>;
 	}
 
@@ -187,7 +203,8 @@ export class CreateQuery<
 		T,
 		InheritableIntoType<C, ReturnType<typeof cb>>,
 		Only,
-		FullWrite
+		FullWrite,
+		InheritableIntoType<C, ReturnType<typeof cb>>
 	>;
 	return(
 		value:
@@ -264,6 +281,6 @@ export class CreateQuery<
 			query += /* surql */ ` TIMEOUT ${ctx.var(this._timeout)}`;
 		}
 
-		return `(${query})`;
+		return displayFetchedWrite(query, this._only, this.fetchPaths());
 	}
 }

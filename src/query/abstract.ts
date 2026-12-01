@@ -1,4 +1,6 @@
-import { BoundQuery, type RetryValue } from "surrealdb";
+import { BoundQuery } from "surrealdb";
+import { bindModelContexts } from "../schema/model";
+import type { StandardSchemaV1 } from "../standard-schema";
 import type { AbstractType, ArrayType } from "../types";
 import {
 	__ctx,
@@ -10,12 +12,15 @@ import {
 	type WorkableContext,
 } from "../utils";
 import { type Actionable, actionable } from "../utils/actionable";
+import { executeQuery } from "./core";
+import { runFacade } from "./facade";
 import {
 	addSignal,
-	applyRequestOptions,
+	mergeRequest,
 	type RequestOptions,
-	withSdkDiagnosis,
+	type RetryValue,
 } from "./request";
+import { type QueryStatement, queryStatement } from "./statement";
 import { parseWritten } from "./write-result";
 
 export type QueryResult<
@@ -86,7 +91,9 @@ export abstract class Query<
 
 	/** Parse and validate a raw query result against this query's result type. */
 	parse(value: unknown): T["infer"] {
-		return this[__type].parse(value);
+		const parsed = this[__type].parse(value);
+		bindModelContexts(parsed, this[__type], this[__ctx].orm);
+		return parsed;
 	}
 
 	/**
@@ -96,7 +103,11 @@ export abstract class Query<
 	 */
 	parseResult(value: unknown): T["infer"] {
 		if (this._skipParse) return value as T["infer"];
-		if (this._lenient) return parseWritten(this[__type], value) as T["infer"];
+		if (this._lenient) {
+			const parsed = parseWritten(this[__type], value) as T["infer"];
+			bindModelContexts(parsed, this[__type], this[__ctx].orm);
+			return parsed;
+		}
 		return this.parse(value);
 	}
 
@@ -149,6 +160,11 @@ export abstract class Query<
 	 * within `milliseconds`, overriding the connection's `requestTimeout`. Pass
 	 * `0` to wait without limit.
 	 *
+	 * The query then rejects with a `DOMException` named `TimeoutError`, as one
+	 * bounded by `AbortSignal.timeout()` does. Its `cause` is the SDK's
+	 * `SurrealTimeoutError`, whose `sent` says whether the request had reached
+	 * the server.
+	 *
 	 * This is a limit on the *client*. It is not the `TIMEOUT` clause that
 	 * `.timeout()` adds to the statement and the server enforces. The server is
 	 * not told the client has given up, so a write that timed out may or may not
@@ -162,8 +178,9 @@ export abstract class Query<
 
 	/**
 	 * Re-send the query, with exponential backoff, when it fails because of a
-	 * transaction conflict with a concurrent write. Defaults to the connection's
-	 * retry behaviour; pass options to override it, or `false` to turn it off.
+	 * transaction conflict with a concurrent write. Without it a query is sent
+	 * once, as the SDK never sends a call twice; pass options to tune the
+	 * retries, or `false` to turn them off.
 	 *
 	 * The whole query is re-sent, which is safe for a single statement. Do not use
 	 * it inside an interactive transaction, where a conflict has already failed
@@ -263,26 +280,32 @@ export abstract class Query<
 		});
 	}
 
-	/** Execute the query against SurrealDB and return the parsed result. */
-	async execute() {
-		this.assertInput();
-		const ctx = displayContext();
-		const query = this[__display](ctx);
-		const { surreal } = this[__ctx].orm;
-		const [result] = await withSdkDiagnosis(surreal, () =>
-			applyRequestOptions(
-				surreal.query<[this["type"]]>(query, ctx.variables),
-				this._request,
-			),
-		);
-		return this.parseResult(result);
+	/**
+	 * How this query is sent: the options of `.signal()`, `.requestTimeout()`
+	 * and `.retry()`.
+	 */
+	get requestOptions(): RequestOptions {
+		return this._request;
 	}
 
 	/**
-	 * Compile this query into a fully-typed SurrealDB {@link BoundQuery} — the
-	 * query string plus its bindings — that can be handed straight to the SDK's
-	 * `surreal.query(...)`, including inside a manual transaction
-	 * (`await db.begin()`):
+	 * Execute the query against SurrealDB and return the parsed result: the
+	 * core's Effect of it, run on the ORM's client or session.
+	 */
+	execute(): Promise<this["type"]> {
+		const { surreal, request } = this[__ctx].orm;
+		const options = mergeRequest(request, this._request);
+		return runFacade(surreal, options, (port) =>
+			executeQuery(this, port, options),
+		);
+	}
+
+	/**
+	 * Compile this query into a SurrealDB {@link BoundQuery} — the query string
+	 * plus its bindings — that can be handed straight to the SDK's
+	 * `surreal.query(...)`, including inside `withTransaction`. Its `decoder`
+	 * runs this query's {@link parseResult} on the answer, so passing it types
+	 * the result from the ORM's inferred schema:
 	 *
 	 * ```ts
 	 * const prepared = orm
@@ -290,25 +313,126 @@ export abstract class Query<
 	 *   .return((user) => ({ fullName: user.name, email: user.email }))
 	 *   .prepare();
 	 *
-	 * const [users] = await db.query(prepared); // users is fully typed
+	 * const [users] = await db.query(prepared, { decoder: prepared.decoder });
 	 * ```
 	 *
-	 * The result type is preserved (`BoundQuery<[this["type"]]>`), so the SDK
-	 * types the response from the ORM's inferred schema. Unlike {@link execute},
-	 * the SDK's raw result is **not** run through this query's {@link parseResult}
-	 * — the caller owns decoding.
+	 * Without the decoder the SDK answers `unknown` for each statement, and the
+	 * caller owns decoding.
 	 *
 	 * Options set with `.signal()`, `.requestTimeout()` and `.retry()` are not
 	 * carried over: they configure how this query is sent, and a prepared query
-	 * is sent by the caller. Configure the SDK query instead, for example
-	 * `surreal.query(prepared).retry()`.
+	 * is sent by the caller. Pass the SDK's `{ signal, requestTimeout }` instead.
 	 */
-	prepare(): BoundQuery<[this["type"]]> {
+	prepare(): PreparedQuery<this["type"]> {
 		this.assertInput();
 		const ctx = displayContext();
 		const query = this[__display](ctx);
-		return new BoundQuery<[this["type"]]>(query, ctx.variables);
+		return new PreparedQuery<this["type"]>(query, ctx.variables, (value) =>
+			this.parseResult(value),
+		);
 	}
+
+	/**
+	 * Compile this query into a statement of the SDK's protocol, version 1:
+	 * the value with `"~surrealdb/statement": 1`, `text`, `bind`, `decode` and
+	 * `classify`. The SDK's `execute` runs it, and so does
+	 * {@link Orm.execute}, and it answers with this query's own result type:
+	 *
+	 * ```ts
+	 * const adults = db.select("user").where((u) => u.age.gte(18)).statement();
+	 *
+	 * const users = await surreal.execute(adults, []); // the SDK's Promise client
+	 * const same = await db.execute(adults);           // the ORM
+	 * ```
+	 *
+	 * The values of the query are bound when it is built, so the statement
+	 * takes no arguments. Its `decode` parses the answer as `await query`
+	 * does, and fails with a {@link QueryDecodeError} that holds what the
+	 * parse threw. Its `classify` keeps the server's errors as they are, as
+	 * `await query` does, but for the one a duplicated `surrealdb` install
+	 * causes, which is a {@link DuplicateSurrealError}.
+	 *
+	 * As with {@link prepare}, options set with `.signal()`,
+	 * `.requestTimeout()` and `.retry()` are not carried over: they configure
+	 * how this query is sent, and a statement is sent by its caller.
+	 */
+	statement(): QueryStatement<this["type"]> {
+		return this.prepare().statement();
+	}
+}
+
+/**
+ * A compiled query: a {@link BoundQuery} with a {@link decoder} that parses
+ * the SDK's answer, one entry per statement, into `[T]`.
+ */
+/**
+ * The SDK's `BoundQuery` constructor, by its form for a text that is not a
+ * literal: a class cannot extend a constructor whose signature is generic.
+ */
+const BoundQueryBase: new (
+	query: string,
+	bindings?: Record<string, unknown>,
+) => BoundQuery = BoundQuery;
+
+export class PreparedQuery<T> extends BoundQueryBase {
+	/** A Standard Schema for the answer of `surreal.query(this)`. */
+	readonly decoder: StandardSchemaV1<unknown, readonly [T]>;
+
+	readonly #parse: (value: unknown) => T;
+
+	constructor(
+		query: string,
+		bindings: Record<string, unknown>,
+		parse: (value: unknown) => T,
+	) {
+		super(query, bindings);
+		this.#parse = parse;
+		this.decoder = decoderOf((value) => {
+			if (!Array.isArray(value) || value.length !== 1) {
+				throw new Error(
+					`Expected one statement's answer, got ${Array.isArray(value) ? value.length : typeof value}`,
+				);
+			}
+			return [parse(value[0])] as const;
+		});
+	}
+
+	/**
+	 * This query as a statement of the SDK's protocol, version 1, for the
+	 * SDK's `execute`. See {@link Query.statement}.
+	 */
+	statement(): QueryStatement<T> {
+		return queryStatement(this.query, this.bindings, this.#parse);
+	}
+}
+
+/**
+ * A Standard Schema whose output is what `parse` makes of a value, and whose
+ * one issue is what `parse` threw. The SDK takes it as a call's `decoder`, and
+ * fails the call with its `SurrealDecodeError` when `parse` throws.
+ */
+export function decoderOf<T>(
+	parse: (value: unknown) => T,
+): StandardSchemaV1<unknown, T> {
+	return {
+		"~standard": {
+			version: 1,
+			vendor: "surqlize",
+			validate(value) {
+				try {
+					return { value: parse(value) };
+				} catch (error) {
+					return {
+						issues: [
+							{
+								message: error instanceof Error ? error.message : String(error),
+							},
+						],
+					};
+				}
+			},
+		},
+	};
 }
 
 type Then<Q extends { type: unknown }> = <

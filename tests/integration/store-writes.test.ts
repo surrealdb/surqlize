@@ -1,5 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { Schema } from "effect";
+import { isTransactionConflict, RecordId } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
 import {
 	createStore,
 	memoryStorage,
@@ -9,9 +11,15 @@ import {
 	table,
 } from "../../src";
 import { encode } from "../../src/store/codec";
-import { atLeast, serverVersion } from "../helpers/db";
+import {
+	atLeast,
+	connectSurreal,
+	rootCredentials,
+	serverVersion,
+	surrealUrl,
+} from "../helpers/db";
 import { startProxy } from "../helpers/proxy";
-import { withTestDb } from "./setup";
+import { ENGINE_LACKS, serverDescribe, serverTest, withTestDb } from "./setup";
 
 // SurrealDB 3.1.0 started reporting a transaction conflict as a structured
 // error, which is what the store recognises as retryable. Earlier servers keep
@@ -29,9 +37,18 @@ const note = table("note", {
 	body: t.option(t.string()),
 });
 
-async function waitFor(check: () => boolean, ms = 10_000, label = "the store") {
+/** The answer of one `SELECT` whose rows have a `title`. */
+const Titles = Schema.Tuple([
+	Schema.Array(Schema.Struct({ title: Schema.String })),
+]);
+
+async function waitFor(
+	check: () => boolean | Promise<boolean>,
+	ms = 10_000,
+	label = "the store",
+) {
 	const deadline = Date.now() + ms;
-	while (!check()) {
+	while (!(await check())) {
 		if (Date.now() > deadline)
 			throw new Error(`timed out waiting for ${label}`);
 		await new Promise((r) => setTimeout(r, 25));
@@ -93,9 +110,10 @@ describe("Store writes (integration)", () => {
 		expect(firstWithA).toBeGreaterThan(-1);
 		expect(seen.slice(firstWithA).every((s) => s === "A")).toBe(true);
 
-		const [stored] =
-			await surreal.query<[{ title: string }[]]>("SELECT * FROM task");
-		expect(stored?.map((r) => r.title)).toEqual(["A"]);
+		const [stored] = await surreal.query("SELECT * FROM task", {
+			decoder: Titles,
+		});
+		expect(stored.map((r) => r.title)).toEqual(["A"]);
 		stop();
 	});
 
@@ -118,12 +136,15 @@ describe("Store writes (integration)", () => {
 		await new Promise((r) => setTimeout(r, 150));
 		expect(titles(all)).toBe("A2");
 
-		const stored =
-			await surreal.query<[{ title: string; priority: number }[]]>(
-				"SELECT * FROM task",
-			);
+		const stored = await surreal.query("SELECT * FROM task", {
+			decoder: Schema.Tuple([
+				Schema.Array(
+					Schema.Struct({ title: Schema.String, priority: Schema.Number }),
+				),
+			]),
+		});
 		expect(stored[0]).toHaveLength(1);
-		expect(stored[0]?.[0]).toMatchObject({ title: "A2", priority: 1 });
+		expect(stored[0][0]).toMatchObject({ title: "A2", priority: 1 });
 		stop();
 	});
 
@@ -175,10 +196,11 @@ describe("Store writes (integration)", () => {
 		]);
 		await new Promise((r) => setTimeout(r, 200));
 		expect(titles(open)).toBe("Fits");
-		const [stored] = await surreal.query<[{ title: string }[]]>(
+		const [stored] = await surreal.query(
 			"SELECT * FROM task WHERE done = false AND priority >= 2",
+			{ decoder: Titles },
 		);
-		expect(stored?.map((r) => r.title)).toEqual(["Fits"]);
+		expect(stored.map((r) => r.title)).toEqual(["Fits"]);
 		stop();
 	});
 
@@ -203,7 +225,7 @@ describe("Store writes (integration)", () => {
 		// only part of it, so it comes back when the database reports it.
 		await writes.update(a.id, { done: false }).committed;
 		await waitFor(() => titles(open) === "A,B");
-		const [stored] = await surreal.query<[{ title: string }[]]>(
+		const [stored] = await surreal.query(
 			"SELECT * FROM task WHERE done = false",
 		);
 		expect(stored).toHaveLength(2);
@@ -403,56 +425,76 @@ describe("Store writes (integration)", () => {
 		stop();
 	});
 
-	test("writes made while disconnected show at once and reach the database on reconnect", async () => {
-		const { surreal } = getTestDb();
-		const proxy = startProxy(process.env.SURREAL_URL || "ws://localhost:8000");
-		const flaky = new Surreal();
-		try {
-			await flaky.connect(proxy.url);
-			await flaky.signin({ username: "root", password: "root" });
-			await flaky.use({
-				namespace: surreal.namespace,
-				database: surreal.database,
-			});
-			const store = createStore(orm(flaky, task), {
-				idleMs: 20,
-				debounceMs: 10,
-				retry: { minMs: 50, maxMs: 200 },
-			});
+	serverTest(ENGINE_LACKS.address)(
+		"writes made while disconnected show at once and reach the database on reconnect",
+		async () => {
+			const { surreal } = getTestDb();
+			const proxy = startProxy(surrealUrl());
+			try {
+				const flaky = await connectSurreal({
+					url: proxy.url,
+					namespace: await surreal.namespace(),
+					database: await surreal.database(),
+				});
+				try {
+					const store = createStore(orm(flaky, task), {
+						idleMs: 20,
+						debounceMs: 10,
+						retry: { minMs: 50, maxMs: 200 },
+					});
 
-			const all = store.query("task");
-			const stop = all.subscribe(() => {});
-			await waitFor(() => titles(all) === "");
+					const all = store.query("task");
+					const stop = all.subscribe(() => {});
+					await waitFor(() => titles(all) === "");
 
-			proxy.sever();
-			await waitFor(() => flaky.status !== "connected", 10_000, "the drop");
+					proxy.sever();
+					await waitFor(
+						async () => (await flaky.status()) !== "connected",
+						10_000,
+						"the drop",
+					);
 
-			const writes = store.table("task");
-			const a = writes.create({ title: "Offline A", done: false, priority: 1 });
-			const b = writes.create({ title: "Offline B", done: false, priority: 2 });
-			writes.update(a.id, { title: "Offline A2" });
-			expect(titles(all)).toBe("Offline A2,Offline B");
-			expect(store.pending.getSnapshot().length).toBe(2);
+					const writes = store.table("task");
+					const a = writes.create({
+						title: "Offline A",
+						done: false,
+						priority: 1,
+					});
+					const b = writes.create({
+						title: "Offline B",
+						done: false,
+						priority: 2,
+					});
+					writes.update(a.id, { title: "Offline A2" });
+					expect(titles(all)).toBe("Offline A2,Offline B");
+					expect(store.pending.getSnapshot().length).toBe(2);
 
-			await waitFor(
-				() => flaky.status === "connected",
-				20_000,
-				"the reconnect",
-			);
-			await Promise.all([a.committed, b.committed]);
-			await waitFor(() => store.pending.getSnapshot().length === 0);
+					await waitFor(
+						async () => (await flaky.status()) === "connected",
+						20_000,
+						"the reconnect",
+					);
+					await Promise.all([a.committed, b.committed]);
+					await waitFor(() => store.pending.getSnapshot().length === 0);
 
-			const [stored] = await surreal.query<[{ title: string }[]]>(
-				"SELECT * FROM task ORDER BY priority",
-			);
-			expect(stored?.map((r) => r.title)).toEqual(["Offline A2", "Offline B"]);
-			await waitFor(() => titles(all) === "Offline A2,Offline B");
-			stop();
-		} finally {
-			await flaky.close();
-			proxy.stop();
-		}
-	});
+					const [stored] = await surreal.query(
+						"SELECT * FROM task ORDER BY priority",
+						{ decoder: Titles },
+					);
+					expect(stored.map((r) => r.title)).toEqual([
+						"Offline A2",
+						"Offline B",
+					]);
+					await waitFor(() => titles(all) === "Offline A2,Offline B");
+					stop();
+				} finally {
+					await flaky.close();
+				}
+			} finally {
+				proxy.stop();
+			}
+		},
+	);
 
 	test("writes left behind by an earlier session are sent when a store starts", async () => {
 		const { db, surreal } = connect();
@@ -469,9 +511,10 @@ describe("Store writes (integration)", () => {
 		const store = createStore(db, { storage });
 		await store.ready;
 		await waitFor(() => store.pending.getSnapshot().length === 0);
-		const [stored] =
-			await surreal.query<[{ title: string }[]]>("SELECT * FROM task");
-		expect(stored?.map((r) => r.title)).toEqual(["Left"]);
+		const [stored] = await surreal.query("SELECT * FROM task", {
+			decoder: Titles,
+		});
+		expect(stored.map((r) => r.title)).toEqual(["Left"]);
 		expect(await storage.load()).toHaveLength(0);
 	});
 
@@ -494,10 +537,11 @@ describe("Store writes (integration)", () => {
 		const store = createStore(db, { storage });
 		await store.ready;
 		await waitFor(() => store.pending.getSnapshot().length === 0);
-		const [stored] =
-			await surreal.query<[{ title: string }[]]>("SELECT * FROM task");
+		const [stored] = await surreal.query("SELECT * FROM task", {
+			decoder: Titles,
+		});
 		expect(stored).toHaveLength(1);
-		expect(stored?.[0]?.title).toBe("Dup");
+		expect(stored[0]?.title).toBe("Dup");
 	});
 
 	test("updating a record that does not exist is refused", async () => {
@@ -514,63 +558,89 @@ describe("Store writes (integration)", () => {
 	});
 });
 
-describe("Store writes that conflict (integration)", () => {
-	const contended = table("contended", { n: t.number(), slow: t.bool() });
-	const getTestDb = withTestDb({
-		perTest: true,
-		setup: async ({ surreal }) => {
-			// The event holds a write that sets `slow` open, so while it waits another
-			// write to the record commits first and the held one is the one that conflicts.
-			await surreal.query(`
+serverDescribe(ENGINE_LACKS.secondConnection)(
+	"Store writes that conflict (integration)",
+	() => {
+		const contended = table("contended", { n: t.number(), slow: t.bool() });
+		const getTestDb = withTestDb({
+			perTest: true,
+			setup: async ({ surreal }) => {
+				// The event holds a write that sets `slow` open, so while it waits another
+				// write to the record commits first and the held one is the one that conflicts.
+				await surreal.query(`
 				DEFINE TABLE contended SCHEMALESS;
-				DEFINE EVENT held ON contended WHEN $after.slow = true THEN { sleep(500ms); };
+				DEFINE EVENT held ON contended WHEN $after.slow = true THEN { sleep(200ms); };
 				CREATE contended:c SET n = 0, slow = false;
 			`);
-		},
-	});
+			},
+		});
 
-	test.skipIf(!structuredConflicts)(
-		"a write that conflicts with a concurrent one is sent again, not dropped",
-		async () => {
-			const { surreal } = getTestDb();
-			const other = new Surreal();
-			const db = orm(surreal, contended);
-			// Every attempt to send the write goes through `update`.
-			const attempts = spyOn(db, "update");
-			const store = createStore(db, { retry: { minMs: 10, maxMs: 50 } });
-			try {
-				await other.connect(process.env.SURREAL_URL || "ws://localhost:8000");
-				await other.signin({ username: "root", password: "root" });
-				await other.use({
-					namespace: surreal.namespace,
-					database: surreal.database,
+		test.skipIf(!structuredConflicts)(
+			"a write that conflicts with a concurrent one is sent again, not dropped",
+			async () => {
+				const { surreal } = getTestDb();
+				const other = await connectSurreal({
+					namespace: await surreal.namespace(),
+					database: await surreal.database(),
 				});
+				const db = orm(surreal, contended);
+				// Every attempt to send the write goes through `update`.
+				const attempts = spyOn(db, "update");
+				const store = createStore(db, { retry: { minMs: 10, maxMs: 50 } });
+				// Another connection changes the record every 50ms, each time while the
+				// store's write is held open, until the store sends that write again:
+				// an update that changes nothing writes nothing, and conflicts with
+				// nothing. SurrealDB 4.0 runs a statement that loses a conflict again by
+				// itself, up to ten times, before it reports the conflict; before 4.0
+				// the first conflict reaches the store. Either way the store must see it.
+				let settled = false;
+				let contending: Promise<void> = Promise.resolve();
+				const contend = async () => {
+					while (!settled && attempts.mock.calls.length < 2) {
+						try {
+							await other.query(
+								"UPDATE contended:c SET n = 2, slow = false, at = time::now()",
+							);
+						} catch (error) {
+							// The held write may commit while this one is under way.
+							if (!isTransactionConflict(error)) throw error;
+						}
+						await new Promise((r) => setTimeout(r, 50));
+					}
+				};
+				try {
+					const write = store
+						.table("contended")
+						.update("c", { n: 1, slow: true });
+					contending = contend();
 
-				const write = store
-					.table("contended")
-					.update("c", { n: 1, slow: true });
-				// By now the write is inside the database, held open by the event.
-				await new Promise((r) => setTimeout(r, 200));
-				await other.query("UPDATE contended:c SET n = 2, slow = false");
+					await expect(write.committed).resolves.toMatchObject({ n: 1 });
+					settled = true;
+					await contending;
+					const [stored] = await surreal.query("SELECT * FROM contended", {
+						decoder: Schema.Tuple([
+							Schema.Array(Schema.Struct({ n: Schema.Number })),
+						]),
+					});
+					expect(stored.map((r) => r.n)).toEqual([1]);
+					expect(store.pending.getSnapshot()).toHaveLength(0);
+					// The first attempt lost the race, so a test that sends once has not
+					// seen a conflict at all.
+					expect(attempts.mock.calls.length).toBeGreaterThanOrEqual(2);
+				} finally {
+					settled = true;
+					await contending.catch(() => undefined);
+					store.dispose();
+					await other.close();
+				}
+			},
+			// On SurrealDB 4.0 the first send's ten runs are held 200ms each.
+			30_000,
+		);
+	},
+);
 
-				await expect(write.committed).resolves.toMatchObject({ n: 1 });
-				const [stored] = await surreal.query<[{ n: number }[]]>(
-					"SELECT * FROM contended",
-				);
-				expect(stored?.map((r) => r.n)).toEqual([1]);
-				expect(store.pending.getSnapshot()).toHaveLength(0);
-				// The first attempt lost the race, so a test that sends once has not
-				// seen a conflict at all.
-				expect(attempts.mock.calls.length).toBeGreaterThanOrEqual(2);
-			} finally {
-				store.dispose();
-				await other.close();
-			}
-		},
-	);
-});
-
-describe("Store gate (integration)", () => {
+serverDescribe(ENGINE_LACKS.signin)("Store gate (integration)", () => {
 	const note = table("note", { title: t.string() });
 	const getTestDb = withTestDb({
 		perTest: true,
@@ -582,7 +652,11 @@ describe("Store gate (integration)", () => {
 
 	test("a write kept from an earlier session waits for the sign-in instead of being sent anonymously", async () => {
 		const { surreal: admin } = getTestDb();
-		const guest = new Surreal();
+		// Connected without credentials: a guest until the gate signs it in.
+		const guest = await SurrealClient.connect(surrealUrl(), {
+			namespace: await admin.namespace(),
+			database: await admin.database(),
+		});
 		const storage = memoryStorage();
 		await storage.put(
 			1,
@@ -594,7 +668,7 @@ describe("Store gate (integration)", () => {
 			}),
 		);
 		const rows = async () =>
-			(await admin.query<[{ title: string }[]]>("SELECT * FROM note"))[0] ?? [];
+			(await admin.query("SELECT * FROM note", { decoder: Titles }))[0];
 
 		let signedIn = false;
 		let writtenBeforeSignIn = -1;
@@ -603,16 +677,11 @@ describe("Store gate (integration)", () => {
 			retry: { minMs: 10, maxMs: 50 },
 			gate: async () => {
 				writtenBeforeSignIn = (await rows()).length;
-				await guest.signin({ username: "root", password: "root" });
+				await guest.signin(rootCredentials());
 				signedIn = true;
 			},
 		});
 		try {
-			await guest.connect(process.env.SURREAL_URL || "ws://localhost:8000");
-			await guest.use({
-				namespace: admin.namespace,
-				database: admin.database,
-			});
 			await store.ready;
 			await new Promise((r) => setTimeout(r, 200));
 			// Not sent, so not refused and dropped: it is still waiting.

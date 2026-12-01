@@ -1,5 +1,8 @@
+import { Layer } from "effect";
 import { orm, type TableFields, type TableSchema, t, table } from "surqlize";
 import { type RecordId, Surreal } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+import * as TestTransport from "surrealdb/testing";
 
 // Strict, invariant type-equality check (not mere assignability), so the
 // assertions below fail if an inferred shape drifts in *either* direction —
@@ -15,7 +18,11 @@ const user = table("user", {
 	age: t.number(),
 });
 
-const db = orm(new Surreal(), user);
+// A client over the SDK's scripted transport: the query is built, never sent.
+const surreal = await SurrealClient.connect(
+	Layer.provideMerge(Surreal.layer({}), TestTransport.layer()),
+);
+const db = orm(surreal, user);
 const query = db
 	.select("user")
 	.where((f) => f.age.gte(18))

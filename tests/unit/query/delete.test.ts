@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, orm, t, table } from "../../../src";
 
 describe("DELETE queries", () => {
@@ -8,7 +8,7 @@ describe("DELETE queries", () => {
 		age: t.number(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("generates bulk DELETE", () => {
 		const query = db.delete("user");

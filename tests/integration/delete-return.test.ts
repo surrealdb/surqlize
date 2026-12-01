@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import type { Surreal } from "surrealdb";
+import { Schema } from "effect";
 import { orm, t, table } from "../../src";
+import type { TestSurreal } from "../helpers/db";
 import { withTestDb } from "./setup";
 
 /**
@@ -19,7 +20,7 @@ const member = table("member", {
 	email: t.string(),
 });
 
-async function setup({ surreal }: { surreal: Surreal }) {
+async function setup({ surreal }: { surreal: TestSurreal }) {
 	await surreal.query(`
 		DEFINE TABLE IF NOT EXISTS member;
 		CREATE member:da1 SET name = "A", email = "a@x";
@@ -28,8 +29,10 @@ async function setup({ surreal }: { surreal: Surreal }) {
 }
 
 /** The number of members stored, read past the ORM. */
-async function countMembers(surreal: Surreal): Promise<number> {
-	const [rows] = await surreal.query<[unknown[]]>("SELECT * FROM member");
+async function countMembers(surreal: TestSurreal): Promise<number> {
+	const [rows] = await surreal.query("SELECT * FROM member", {
+		decoder: Schema.Tuple([Schema.Array(Schema.Unknown)]),
+	});
 	return rows.length;
 }
 

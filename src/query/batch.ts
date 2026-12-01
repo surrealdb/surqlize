@@ -1,14 +1,16 @@
-import { BoundQuery, type RetryValue } from "surrealdb";
+import type { Effect } from "effect";
+import type { BoundQuery } from "surrealdb";
 import type { DisplayContext } from "../utils/display.ts";
 import { displayContext } from "../utils/display.ts";
 import { __display } from "../utils/workable.ts";
 import type { Query } from "./abstract.ts";
+import { batchText, executeBatch, planBatch } from "./core.ts";
+import { runFacade } from "./facade.ts";
 import {
 	addSignal,
-	bindSignals,
 	type RequestOptions,
-	type SurrealConnection,
-	withSdkDiagnosis,
+	type RetryValue,
+	type SurrealHandle,
 } from "./request.ts";
 
 /**
@@ -31,22 +33,13 @@ export type BatchResult<Q extends Query<any, any>[]> = {
 // biome-ignore lint/suspicious/noExplicitAny: required for generic constraint flexibility
 export class BatchQuery<Q extends Query<any, any>[]> {
 	constructor(
-		private readonly surreal: SurrealConnection,
+		private readonly surreal: SurrealHandle,
 		private readonly queries: Q,
 		private readonly options: RequestOptions = {},
 	) {}
 
-	/** Render each query as a single statement sharing one variable store. */
-	private statements(inp: DisplayContext): string[] {
-		return this.queries.map((q) => {
-			const sql = q[__display](inp);
-			// Strip outer parentheses that queries add for subquery usage
-			return sql.startsWith("(") && sql.endsWith(")") ? sql.slice(1, -1) : sql;
-		});
-	}
-
 	[__display](inp: DisplayContext): string {
-		return `BEGIN TRANSACTION; ${this.statements(inp).join("; ")}; COMMIT TRANSACTION;`;
+		return batchText(this.queries, inp);
 	}
 
 	toString(): string {
@@ -78,6 +71,9 @@ export class BatchQuery<Q extends Query<any, any>[]> {
 	 * within `milliseconds` (per attempt, when retrying), overriding the
 	 * connection's `requestTimeout`. Pass `0` to wait without limit. As for
 	 * {@link BatchQuery.signal}, the batch may or may not have been committed.
+	 *
+	 * The batch then rejects with a `DOMException` named `TimeoutError`, whose
+	 * `cause` is the SDK's `SurrealTimeoutError`, as a query does.
 	 */
 	requestTimeout(milliseconds: number): BatchQuery<Q> {
 		return this.withOptions({ ...this.options, requestTimeout: milliseconds });
@@ -85,8 +81,8 @@ export class BatchQuery<Q extends Query<any, any>[]> {
 
 	/**
 	 * Re-send the whole batch when it fails because of a conflict with a
-	 * concurrent transaction. Defaults to the connection's retry behaviour; pass
-	 * options to override it, or `false` to turn it off.
+	 * concurrent transaction, with backoff. Without it a batch is sent once; pass
+	 * options to tune the retries, or `false` to turn them off.
 	 *
 	 * Conflicts are recognised from the structured `TransactionConflict` error
 	 * that SurrealDB 3.1.0 and later report. For earlier servers, pass a
@@ -96,27 +92,36 @@ export class BatchQuery<Q extends Query<any, any>[]> {
 		return this.withOptions({ ...this.options, retry: options });
 	}
 
-	async execute(): Promise<BatchResult<Q>> {
-		for (const q of this.queries) q.assertInput();
-		const ctx = displayContext();
-		const statements = this.statements(ctx);
-		const connection = bindSignals(this.surreal, this.options);
-		// The SDK wraps the statements in BEGIN/COMMIT itself and resolves to one
-		// result per statement — and each query here is exactly one statement. It
-		// resolves an empty list to `[]`, but rejects an empty statement.
-		const queries =
-			statements.length === 0
-				? []
-				: [new BoundQuery(statements.join("; "), ctx.variables)];
-		const results = await withSdkDiagnosis(connection, () =>
-			connection.transaction<unknown[]>(queries, {
-				retry: this.options.retry,
-				requestTimeout: this.options.requestTimeout,
-			}),
+	/**
+	 * What the batch sends and how its answers are read, without sending it:
+	 * the one query of its statements, or `undefined` for an empty batch, and
+	 * the parser of each statement's answer. It checks the input of each query
+	 * first, and throws as `execute` does. `surqlize/effect` sends it too.
+	 */
+	prepare(): {
+		readonly query: BoundQuery | undefined;
+		readonly parse: (index: number, value: unknown) => unknown;
+		readonly size: number;
+	} {
+		return planBatch(this.queries);
+	}
+
+	/**
+	 * Send the batch and return the answer of each query: the core's Effect of
+	 * it, run on the ORM's client or session. The SDK wraps the statements in
+	 * BEGIN/COMMIT itself and answers once per statement, and each query here
+	 * is exactly one statement. An empty batch sends nothing.
+	 */
+	execute(): Promise<BatchResult<Q>> {
+		return runFacade(
+			this.surreal,
+			this.options,
+			(port) =>
+				executeBatch(this.queries, port, this.options) as Effect.Effect<
+					BatchResult<Q>,
+					unknown
+				>,
 		);
-		return results.map((result, i) => {
-			return this.queries[i]!.parseResult(result);
-		}) as BatchResult<Q>;
 	}
 
 	// biome-ignore lint/suspicious/noThenProperty: intentional for Promise-like behavior

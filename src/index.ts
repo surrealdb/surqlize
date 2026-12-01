@@ -23,8 +23,23 @@ export type {
 	WhereObject,
 } from "./query/object-filter";
 export * from "./query/relate";
-export type { SurrealConnection } from "./query/request";
+export type {
+	AnyConnection,
+	MissingCapability,
+	Needs,
+	OrmCapability,
+	QueryConnection,
+	RetryOptions,
+	RetryValue,
+	SurrealConnection,
+} from "./query/request";
 export * from "./query/select";
+export {
+	classifyFailure,
+	QueryDecodeError,
+	type QueryFailure,
+	type QueryStatement,
+} from "./query/statement";
 export * from "./query/transaction";
 export * from "./query/update";
 export * from "./query/upsert";

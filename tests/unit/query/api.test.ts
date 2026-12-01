@@ -1,20 +1,37 @@
 import { describe, expect, test } from "bun:test";
-import { type SurrealSession, UnsuccessfulApiError } from "surrealdb";
-import { ApiClient, api, TypeParseError, t } from "../../../src";
+import { SurrealUnsuccessfulApiError } from "surrealdb";
+import {
+	ApiClient,
+	api,
+	type SurrealConnection,
+	TypeParseError,
+	t,
+} from "../../../src";
 
 /**
- * Creates a mock SurrealSession whose `.api().invoke()` returns
- * the given response. This lets us test ApiClient's parsing and
- * delegation logic without a real database.
+ * Creates a mock connection whose `.api().invoke()` answers the given status,
+ * body and headers as the SDK does, with `ok` for a 2xx status. This lets us
+ * test ApiClient's parsing and delegation logic without a real database.
  */
-function mockSurreal(invokeResult: unknown): SurrealSession {
+function mockSurreal(invokeResult: {
+	status: number;
+	body?: unknown;
+	headers?: Record<string, string>;
+}): SurrealConnection {
+	const { status, body, headers = {} } = invokeResult;
 	return {
 		api() {
 			return {
-				invoke: () => Promise.resolve(invokeResult),
+				invoke: () =>
+					Promise.resolve({
+						ok: status >= 200 && status < 300,
+						status,
+						headers,
+						body,
+					}),
 			};
 		},
-	} as unknown as SurrealSession;
+	} as unknown as SurrealConnection;
 }
 
 describe("ApiClient", () => {
@@ -136,7 +153,7 @@ describe("ApiClient", () => {
 			const err = await rejection(client.get("/typed"));
 
 			expect(err).not.toBeInstanceOf(TypeParseError);
-			expect(err).toBeInstanceOf(UnsuccessfulApiError);
+			expect(err).toBeInstanceOf(SurrealUnsuccessfulApiError);
 		});
 
 		test("the error carries the status and the raw body", async () => {
@@ -149,14 +166,13 @@ describe("ApiClient", () => {
 
 			const err = (await rejection(
 				client.get("/typed"),
-			)) as UnsuccessfulApiError;
+			)) as SurrealUnsuccessfulApiError;
 
-			expect(err.response.status).toBe(500);
-			expect(err.response.body).toBe("An error occurred: boom");
-			expect(err.response.headers).toEqual({ "x-a": "b" });
+			expect(err.status).toBe(500);
+			expect(err.body).toBe("An error occurred: boom");
+			expect(err.headers).toEqual({ "x-a": "b" });
 			expect(err.path).toBe("/typed");
 			expect(err.method).toBe("get");
-			expect(err.message).toContain("500");
 		});
 
 		test("a failure body that fits the success type is still a failure", async () => {
@@ -165,10 +181,10 @@ describe("ApiClient", () => {
 
 			const err = (await rejection(
 				client.get("/typed"),
-			)) as UnsuccessfulApiError;
+			)) as SurrealUnsuccessfulApiError;
 
-			expect(err).toBeInstanceOf(UnsuccessfulApiError);
-			expect(err.response.body).toEqual({ message: "gone" });
+			expect(err).toBeInstanceOf(SurrealUnsuccessfulApiError);
+			expect(err.body).toEqual({ message: "gone" });
 		});
 
 		test("a failure with no body is a failure", async () => {
@@ -177,7 +193,7 @@ describe("ApiClient", () => {
 
 			const err = await rejection(client.get("/typed"));
 
-			expect(err).toBeInstanceOf(UnsuccessfulApiError);
+			expect(err).toBeInstanceOf(SurrealUnsuccessfulApiError);
 		});
 
 		test("an endpoint with no response schema fails the same way", async () => {
@@ -186,7 +202,7 @@ describe("ApiClient", () => {
 
 			const err = await rejection(client.get("/untyped"));
 
-			expect(err).toBeInstanceOf(UnsuccessfulApiError);
+			expect(err).toBeInstanceOf(SurrealUnsuccessfulApiError);
 		});
 
 		test("every method reports a failure", async () => {
@@ -207,7 +223,9 @@ describe("ApiClient", () => {
 				() => client.patch("/item"),
 				() => client.trace("/item"),
 			]) {
-				expect(await rejection(call())).toBeInstanceOf(UnsuccessfulApiError);
+				expect(await rejection(call())).toBeInstanceOf(
+					SurrealUnsuccessfulApiError,
+				);
 			}
 		});
 
@@ -220,19 +238,9 @@ describe("ApiClient", () => {
 			for (const status of [199, 300, 302, 400, 503]) {
 				const client = new ApiClient(mockSurreal({ status, body }), [typed]);
 				expect(await rejection(client.get("/typed"))).toBeInstanceOf(
-					UnsuccessfulApiError,
+					SurrealUnsuccessfulApiError,
 				);
 			}
-		});
-
-		test("a response without a status is left as it was", async () => {
-			const surreal = mockSurreal({ body: { message: "hi" } });
-			const client = new ApiClient(surreal, [typed]);
-
-			const response = await client.get("/typed");
-
-			expect(response.status).toBeUndefined();
-			expect(response.body).toEqual({ message: "hi" });
 		});
 	});
 

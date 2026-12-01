@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import type { LiveMessage, LiveSubscription } from "../../src";
 import { seedTestData } from "../helpers/db";
 import { withTestDb } from "./setup";
@@ -7,6 +8,11 @@ import { withTestDb } from "./setup";
  * Seeded users: alice (30), bob (25), charlie (35). Chained `.where()` calls AND
  * together, so each test narrows the rows the previous calls kept.
  */
+
+/** The answer of a `SELECT email` query. */
+const Emails = Schema.Tuple([
+	Schema.Array(Schema.Struct({ email: Schema.String })),
+]);
 
 /** Resolve with the next `count` notifications for `action`, or reject on timeout. */
 function collect<T>(
@@ -96,10 +102,11 @@ describe("chained where() against SurrealDB", () => {
 				.where((u) => u.age.lt(33))
 				.execute();
 
-			const [rows] = await surreal.query<[{ email: string }[]]>(
+			const [rows] = await surreal.query(
 				"SELECT email FROM user ORDER BY email",
+				{ decoder: Emails },
 			);
-			expect(rows?.map((r) => r.email)).toEqual([
+			expect(rows.map((r) => r.email)).toEqual([
 				"bob@example.com",
 				"changed@example.com",
 				"charlie@example.com",
@@ -116,10 +123,11 @@ describe("chained where() against SurrealDB", () => {
 				.where((u) => u.age.lt(33))
 				.execute();
 
-			const [rows] = await surreal.query<[{ email: string }[]]>(
+			const [rows] = await surreal.query(
 				"SELECT email FROM user ORDER BY email",
+				{ decoder: Emails },
 			);
-			expect(rows?.map((r) => r.email)).toEqual([
+			expect(rows.map((r) => r.email)).toEqual([
 				"bob@example.com",
 				"charlie@example.com",
 			]);

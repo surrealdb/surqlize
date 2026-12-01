@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, http, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("HTTP functions", () => {
 	const resource = table("resource", {
@@ -8,7 +10,7 @@ describe("HTTP functions", () => {
 		body: t.string(),
 	});
 
-	const db = orm(new Surreal(), resource);
+	const db = orm(client, resource);
 
 	test("http.head() generates http::head", () => {
 		const query = db.select("resource").return((res) => ({

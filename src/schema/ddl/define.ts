@@ -1,6 +1,8 @@
 import type { FieldDdl } from "../../types/ddl";
 import { EdgeSchema } from "../edge";
+import type { Orm } from "../orm";
 import type { TableSchema } from "../table";
+import { computedFields } from "./computed";
 import { defineEvent } from "./event-ddl";
 import { type FlatField, flattenFields } from "./flatten";
 import { defineIndex } from "./index-ddl";
@@ -26,6 +28,12 @@ export interface DefineOptions {
 	 * stays within its own table needs none.
 	 */
 	tables?: RenderTables;
+	/**
+	 * The ORM a computed field built with the query builder is rendered against.
+	 * Without one, it is rendered against an ORM over `tables`.
+	 */
+	// biome-ignore lint/suspicious/noExplicitAny: an ORM over any tables
+	orm?: Orm<any>;
 }
 
 /** What a permission rule on `tb` is rendered against. */
@@ -205,8 +213,8 @@ export interface SchemaStatement {
  * The statements {@link defineSchema} renders, each with what it defines, so
  * that two generations can be compared by name.
  *
- * Computed fields (`TableSchema.computed()`) are left out: they have a
- * statement of their own, rendered against an ORM.
+ * Computed fields (`TableSchema.computed()`) follow the table's other fields,
+ * each a `DEFINE FIELD … COMPUTED`.
  */
 export function schemaStatements(
 	schema: DefinableSchema,
@@ -230,6 +238,15 @@ export function schemaStatements(
 				...options,
 				tables: environment(schema.tb, options, schema).tables,
 			}),
+		});
+	}
+
+	// A computed field reads the others, so it follows them.
+	for (const field of computedFields(schema, options)) {
+		statements.push({
+			kind: "field",
+			name: `${schema.tb}.${field.name}`,
+			sql: field.sql,
 		});
 	}
 

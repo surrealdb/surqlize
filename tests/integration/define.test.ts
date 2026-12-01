@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { edge, expr, t, table } from "../../src";
 import { defineSchema } from "../../src/schema/ddl/define";
 import { atLeast, serverVersion } from "../helpers/db";
@@ -6,6 +7,16 @@ import { withTestDb } from "./setup";
 
 // SurrealDB accepts a `DEFAULT` on the `id` field from 3.2; earlier servers refuse it.
 const defaultOnId = atLeast(await serverVersion(), 3, 2);
+
+/** The answer of `INFO FOR TABLE`, as far as these tests read it. */
+const TableInfo = Schema.Tuple([
+	Schema.Struct({ fields: Schema.Record(Schema.String, Schema.String) }),
+]);
+
+/** The answer of `INFO FOR DB`, as far as these tests read it. */
+const DbInfo = Schema.Tuple([
+	Schema.Struct({ tables: Schema.Record(Schema.String, Schema.String) }),
+]);
 
 /**
  * Generated DDL has to be executed to be trusted.
@@ -19,9 +30,10 @@ describe("Generated DDL applies to SurrealDB", () => {
 	/** Run every statement, then read the table's fields back. */
 	async function apply(statements: string[]): Promise<Record<string, string>> {
 		await db().surreal.query(statements.join("\n"));
-		const [info] = await db().surreal.query<
-			[{ fields: Record<string, string> }]
-		>(`INFO FOR TABLE ${tableNameOf(statements[0] as string)};`);
+		const [info] = await db().surreal.query(
+			`INFO FOR TABLE ${tableNameOf(statements[0] as string)};`,
+			{ decoder: TableInfo },
+		);
 		return info.fields;
 	}
 
@@ -147,10 +159,9 @@ describe("Generated DDL applies to SurrealDB", () => {
 		expect(statements[0]).toContain("CHANGEFEED 1d INCLUDE ORIGINAL");
 
 		await db().surreal.query(statements.join("\n"));
-		const [info] =
-			await db().surreal.query<[{ tables: Record<string, string> }]>(
-				"INFO FOR DB;",
-			);
+		const [info] = await db().surreal.query("INFO FOR DB;", {
+			decoder: DbInfo,
+		});
 		expect(info.tables.loose).toContain("SCHEMALESS");
 	});
 

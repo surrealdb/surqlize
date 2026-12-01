@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal, Table } from "surrealdb";
+import { RecordId, Table } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, orm, t, table } from "../../../src";
 import { resolveSubjectSchema } from "../../../src/query/subject.ts";
 
@@ -23,7 +24,7 @@ const file = table("file", {
 	name: t.string(),
 	owner: t.record(["user", "company"]),
 });
-const db = orm(new Surreal(), user, company, file);
+const db = orm({} as SurrealConnection, user, company, file);
 
 describe("polymorphic / multi-table SELECT", () => {
 	test("polymorphic record-link .select() no longer crashes (regression)", () => {

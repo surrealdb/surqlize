@@ -1,14 +1,17 @@
+import { Deferred, Effect, Exit, Fiber, Stream } from "effect";
 import {
-	isRetryableConflict,
+	isTransactionConflict,
 	RecordId,
 	type RecordIdValue,
-	ServerError,
 	toSurqlString,
 } from "surrealdb";
 import { OrmError } from "../error";
 import type { LiveMessage } from "../query/live";
 import type { CreateInput } from "../query/modification-methods";
+import { isServerFailure } from "../query/request";
 import type { SelectQuery } from "../query/select";
+import { bindModelContexts, hydrateModelRow } from "../schema/model";
+import { ModelType } from "../schema/model-type";
 import type { Orm } from "../schema/orm";
 import type { WorkableContext } from "../utils";
 import { matchesWhere } from "./match";
@@ -18,18 +21,23 @@ import {
 	type OutboxOp,
 	type OutboxStorage,
 } from "./outbox";
-import { applyOverlay } from "./overlay";
+import {
+	applyOverlayWithMaterializer,
+	type OverlayMaterializer,
+} from "./overlay";
 import {
 	type ConnectionSignal,
 	QueryStore,
+	type QueryStoreSources,
 	type StoreSnapshot,
 } from "./query-store";
 
 export type StoreOptions = {
 	/**
 	 * Where connection events come from. Defaults to the connection of the ORM
-	 * when it is a `Surreal` instance. Without one, the store cannot tell when
-	 * the connection dropped and so does not refresh after a reconnect.
+	 * when it is a `SurrealClient`, whose `statusChanges()` it follows. Without
+	 * one, the store cannot tell when the connection dropped and so does not
+	 * refresh after a reconnect.
 	 */
 	connection?: ConnectionEvents;
 	/** How long a query keeps running after its last subscriber leaves. Default 100. */
@@ -75,7 +83,7 @@ export type Write<Tb extends string, Row> = {
 	committed: Promise<Row | undefined>;
 };
 
-/** The part of a `Surreal` instance the store listens to. */
+/** What the store listens to: a `SurrealClient`'s changes of status, as events. */
 export type ConnectionEvents = {
 	subscribe(
 		event: "connected" | "reconnecting" | "disconnected",
@@ -97,6 +105,53 @@ type ClientFilter = {
 
 const isConnectionEvents = (value: unknown): value is ConnectionEvents =>
 	typeof (value as ConnectionEvents | undefined)?.subscribe === "function";
+
+/** The part of a `SurrealClient` that says how its connection is. */
+type StatusSource = {
+	statusChanges(options?: {
+		signal?: AbortSignal;
+	}): AsyncIterable<"connecting" | "connected" | "reconnecting" | "closed">;
+};
+
+const isStatusSource = (value: unknown): value is StatusSource =>
+	typeof (value as StatusSource | undefined)?.statusChanges === "function";
+
+/**
+ * The events of a client's connection, read from its `statusChanges()`. The
+ * first status it gives is the state now, which is not an event, so it is
+ * passed over; `closed` is a disconnection.
+ */
+function statusEvents(source: StatusSource): ConnectionEvents {
+	return {
+		subscribe(event, listener) {
+			const following = Effect.runFork(
+				followStatus(source, (happened) => {
+					if (happened === event) listener();
+				}),
+			);
+			return () => {
+				Effect.runFork(Fiber.interrupt(following));
+			};
+		},
+	};
+}
+
+/** Call `onEvent` for each change of `source`'s status after the first, until interrupted. */
+const followStatus = (
+	source: StatusSource,
+	onEvent: (event: "connected" | "reconnecting" | "disconnected") => void,
+): Effect.Effect<void> =>
+	Stream.fromAsyncIterable(source.statusChanges(), (error) => error).pipe(
+		Stream.drop(1),
+		Stream.runForEach((status) =>
+			Effect.sync(() => {
+				if (status !== "connecting")
+					onEvent(status === "closed" ? "disconnected" : status);
+			}),
+		),
+		// The stream ends when the subscription is stopped or the client closes.
+		Effect.ignore,
+	);
 
 /** A stable key for a query: its text and what it binds. */
 function keyOf(text: string, bindings: unknown): string {
@@ -195,7 +250,8 @@ export class Store<O extends Orm> {
 	readonly #outbox: Outbox;
 	readonly #gate: (() => Promise<void>) | undefined;
 	#gateOpen: boolean;
-	#opening: Promise<void> | undefined;
+	/** The call of the gate in progress, if there is one. */
+	#opening: Deferred.Deferred<void, unknown> | undefined;
 
 	/**
 	 * Writes that have not been accepted by the database yet, oldest first. The
@@ -216,7 +272,11 @@ export class Store<O extends Orm> {
 		this.#idleMs = options.idleMs ?? 100;
 		this.#debounceMs = options.debounceMs ?? 20;
 		const candidate = options.connection ?? db.surreal;
-		this.#connection = isConnectionEvents(candidate) ? candidate : undefined;
+		this.#connection = isConnectionEvents(candidate)
+			? candidate
+			: isStatusSource(candidate)
+				? statusEvents(candidate)
+				: undefined;
 		this.#gate = options.gate;
 		this.#gateOpen = options.gate === undefined;
 		this.#outbox = new Outbox({
@@ -227,12 +287,12 @@ export class Store<O extends Orm> {
 			// again cannot count it twice, so it is not a refusal. Only a server that
 			// reports the conflict in a structured way (3.1.0 or later) is recognised.
 			isPermanent: (error) =>
-				!isRetryableConflict(error) &&
-				(error instanceof ServerError || error instanceof OrmError),
+				!isTransactionConflict(error) &&
+				(isServerFailure(error) || error instanceof OrmError),
 			isOnline: () =>
 				(this.#connection === undefined || this.#online) && this.#gateOpen,
 			onWrite: () => {
-				if (!this.#gateOpen) void this.#open().catch(() => {});
+				if (!this.#gateOpen) Effect.runFork(Effect.ignore(this.#open()));
 			},
 			retry: {
 				minMs: options.retry?.minMs ?? 500,
@@ -287,31 +347,43 @@ export class Store<O extends Orm> {
 	 * is made at a time, and a failed one is forgotten, so the next need tries
 	 * again. Writes that were held are sent once it has opened.
 	 */
-	#open(): Promise<void> {
-		this.#opening ??= (async () => this.#gate?.())().then(
-			() => {
-				this.#opening = undefined;
-				this.#gateOpen = true;
-				void this.#outbox.flush();
-			},
-			(error) => {
-				this.#opening = undefined;
-				throw error;
-			},
-		);
-		return this.#opening;
+	#open(): Effect.Effect<void, unknown> {
+		return Effect.suspend(() => {
+			if (this.#gateOpen) return Effect.void;
+			if (this.#opening === undefined) {
+				const opening = Deferred.makeUnsafe<void, unknown>();
+				this.#opening = opening;
+				const gate = this.#gate;
+				Effect.runFork(
+					Effect.tryPromise({
+						try: () => gate?.() ?? Promise.resolve(),
+						catch: (error) => error,
+					}).pipe(
+						Effect.exit,
+						Effect.flatMap((exit) =>
+							Effect.sync(() => {
+								this.#opening = undefined;
+								if (Exit.isSuccess(exit)) {
+									this.#gateOpen = true;
+									Effect.runFork(this.#outbox.flushEffect);
+								}
+								Deferred.doneUnsafe(opening, exit);
+							}),
+						),
+					),
+				);
+			}
+			return Deferred.await(this.#opening);
+		});
 	}
 
 	/** `run`, after the gate has opened. Not wrapped at all when there is no gate. */
-	#gated<T>(run: () => Promise<T>): () => Promise<T> {
+	#gated<T, E>(run: Effect.Effect<T, E>): Effect.Effect<T, unknown> {
 		if (!this.#gate) return run;
-		return async () => {
-			if (!this.#gateOpen) await this.#open();
-			return run();
-		};
+		return Effect.andThen(this.#open(), run);
 	}
 
-	async #send(op: OutboxOp): Promise<unknown> {
+	#send(op: OutboxOp): Effect.Effect<unknown, unknown> {
 		const db = this.db as unknown as Record<
 			string,
 			(
@@ -323,23 +395,33 @@ export class Store<O extends Orm> {
 				execute(): Promise<unknown[]>;
 			}
 		>;
-		if (op.kind === "delete") {
-			await db.delete?.(op.table, op.id)?.execute();
-			return undefined;
-		}
-		// A create is an upsert of the whole record, so sending it again after a
-		// lost answer leaves the same record rather than failing as a duplicate.
-		const query =
-			op.kind === "create"
-				? db.upsert?.(op.table, op.id)?.content(op.data ?? {})
-				: db.update?.(op.table, op.id)?.merge(op.data ?? {});
-		const [row] = (await query?.execute()) ?? [];
-		if (row === undefined) {
-			throw new OrmError(
-				`${op.table}:${String(op.id)} does not exist, so it cannot be updated`,
+		const executed = (
+			query: { execute(): Promise<unknown[]> } | undefined,
+		): Effect.Effect<unknown[], unknown> =>
+			Effect.tryPromise({
+				try: () => query?.execute() ?? Promise.resolve([]),
+				catch: (error) => error,
+			});
+		return Effect.suspend(() => {
+			if (op.kind === "delete") {
+				return Effect.as(executed(db.delete?.(op.table, op.id)), undefined);
+			}
+			// A create is an upsert of the whole record, so sending it again after a
+			// lost answer leaves the same record rather than failing as a duplicate.
+			const query =
+				op.kind === "create"
+					? db.upsert?.(op.table, op.id)?.content(op.data ?? {})
+					: db.update?.(op.table, op.id)?.merge(op.data ?? {});
+			return Effect.flatMap(executed(query), ([row]) =>
+				row === undefined
+					? Effect.fail(
+							new OrmError(
+								`${op.table}:${String(op.id)} does not exist, so it cannot be updated`,
+							),
+						)
+					: Effect.succeed(row),
 			);
-		}
-		return row;
+		});
 	}
 
 	/** Record the result of an accepted write in every running query of its table. */
@@ -395,9 +477,45 @@ export class Store<O extends Orm> {
 		const db = this.db as Orm;
 		const select = (db.select as (tb: string) => unknown)(tb);
 		const query = (build ? build(select as never) : select) as {
-			execute(): Promise<unknown>;
+			execute(): PromiseLike<unknown>;
 			prepare(): { query: string; bindings: unknown };
+			entry?: unknown;
 		};
+		// A query whose rows are model instances shows its waiting writes as
+		// instances too, each built by the model and bound to this ORM. A
+		// model's hydrate() must take a partial row: a waiting create lacks what
+		// the database would fill in.
+		const rowSchema = query.entry;
+		const hydrate = (row: Record<string, unknown>) => {
+			if (!(rowSchema instanceof ModelType)) return row;
+			const model = hydrateModelRow(
+				rowSchema.model,
+				rowSchema.tb,
+				rowSchema.usesModelBase,
+				row,
+			);
+			bindModelContexts(model, rowSchema, db);
+			return model;
+		};
+		const materializer: OverlayMaterializer<unknown> | undefined =
+			rowSchema instanceof ModelType
+				? {
+						create: (row) => hydrate(row),
+						update: (row, data) => {
+							if (!(row instanceof rowSchema.model)) return undefined;
+							const record = Object.fromEntries(
+								Object.entries(row).filter(
+									([, value]) => typeof value !== "function",
+								),
+							);
+							return hydrate({
+								...record,
+								...data,
+								id: (row as { id: unknown }).id,
+							});
+						},
+					}
+				: undefined;
 		// A query that is a plain filter can be checked against records on the
 		// client, which lets a local write enter or leave the result at once.
 		const filter = build
@@ -412,59 +530,93 @@ export class Store<O extends Orm> {
 		if (existing) return existing.query;
 
 		let stop = () => {};
-		const store = new QueryStore<unknown>({
-			table: tb,
-			mode: build ? "refetch" : "direct",
-			overlay: {
-				apply: (rows, direct) => {
-					const ops = this.#outbox.forTable(tb);
-					if (direct) return applyOverlay(rows, ops, recordKey, true);
-					if (!filter) return applyOverlay(rows, ops, recordKey, false);
-					return applyOverlay(
-						rows,
-						ops,
-						recordKey,
-						(row) =>
-							!filter.ordered &&
-							matchesWhere(filter.where, row, { partial: true }) === true,
-						(row) => matchesWhere(filter.where, row) !== false,
-					);
-				},
-				subscribe: this.#outbox.subscribe,
-			},
-			membership: filter ? (row) => matchesWhere(filter.where, row) : undefined,
-			insertable: filter ? !filter.ordered : false,
-			fetch: this.#gated(async () => {
-				const result = await query.execute();
-				if (Array.isArray(result)) return result;
-				return result == null ? [] : [result];
-			}),
+		const sources: QueryStoreSources<unknown> = {
+			fetch: this.#gated(
+				Effect.map(
+					Effect.tryPromise({
+						try: () => query.execute(),
+						catch: (error) => error,
+					}),
+					(result) =>
+						Array.isArray(result) ? result : result == null ? [] : [result],
+				),
+			),
 			live: (handler) =>
-				this.#gated(() =>
-					(
-						db.live as (tb: string) => {
-							subscribe(
-								h: (m: LiveMessage<unknown>) => void,
-							): Promise<() => void>;
-						}
-					)(tb).subscribe(handler),
-				)(),
-			// A row with no key is the record of no write.
-			keyOf: (row) => recordKey(row) ?? "",
-			keyOfId: (id) => String(id),
-			sort: options.sort as ((a: unknown, b: unknown) => number) | undefined,
-			onConnection: this.#connection && ((listener) => this.#listen(listener)),
-			// A query that was stopped and replaced can still stop again, when a holder
-			// of it subscribes and leaves: it must not forget the one that replaced it.
-			onDispose: () => {
-				if (this.#stores.get(key)?.query === store) this.#stores.delete(key);
+				this.#gated(
+					Effect.tryPromise({
+						try: () =>
+							(
+								db.live as (tb: string) => {
+									subscribe(
+										h: (m: LiveMessage<unknown>) => void,
+									): Promise<() => void>;
+								}
+							)(tb).subscribe(handler),
+						catch: (error) => error,
+					}),
+				),
+		};
+		const store = new QueryStore<unknown>(
+			{
+				table: tb,
+				mode: build ? "refetch" : "direct",
+				overlay: {
+					apply: (rows, direct) => {
+						const ops = this.#outbox.forTable(tb);
+						if (direct)
+							return applyOverlayWithMaterializer(
+								rows,
+								ops,
+								recordKey,
+								true,
+								undefined,
+								materializer,
+							);
+						if (!filter)
+							return applyOverlayWithMaterializer(
+								rows,
+								ops,
+								recordKey,
+								false,
+								undefined,
+								materializer,
+							);
+						return applyOverlayWithMaterializer(
+							rows,
+							ops,
+							recordKey,
+							(row) =>
+								!filter.ordered &&
+								matchesWhere(filter.where, row, { partial: true }) === true,
+							(row) => matchesWhere(filter.where, row) !== false,
+							materializer,
+						);
+					},
+					subscribe: this.#outbox.subscribe,
+				},
+				membership: filter
+					? (row) => matchesWhere(filter.where, row)
+					: undefined,
+				insertable: filter ? !filter.ordered : false,
+				// A row with no key is the record of no write.
+				keyOf: (row) => recordKey(row) ?? "",
+				keyOfId: (id) => String(id),
+				sort: options.sort as ((a: unknown, b: unknown) => number) | undefined,
+				onConnection:
+					this.#connection && ((listener) => this.#listen(listener)),
+				// A query that was stopped and replaced can still stop again, when a holder
+				// of it subscribes and leaves: it must not forget the one that replaced it.
+				onDispose: () => {
+					if (this.#stores.get(key)?.query === store) this.#stores.delete(key);
+				},
+				registerStop: (stopQuery) => {
+					stop = stopQuery;
+				},
+				idleMs: this.#idleMs,
+				debounceMs: this.#debounceMs,
 			},
-			registerStop: (stopQuery) => {
-				stop = stopQuery;
-			},
-			idleMs: this.#idleMs,
-			debounceMs: this.#debounceMs,
-		});
+			sources,
+		);
 		this.#stores.set(key, { query: store, stop });
 		return store;
 	}
@@ -474,7 +626,12 @@ export class Store<O extends Orm> {
 		const offs = [
 			// Writes go first, so that the read that follows includes them.
 			connection.subscribe("connected", () => {
-				void this.#outbox.flush().finally(() => listener("connected"));
+				Effect.runFork(
+					Effect.ensuring(
+						this.#outbox.flushEffect,
+						Effect.sync(() => listener("connected")),
+					),
+				);
 			}),
 			connection.subscribe("reconnecting", () => listener("disconnected")),
 			connection.subscribe("disconnected", () => listener("disconnected")),
@@ -524,7 +681,7 @@ export class TableWriter<O extends Orm, Tb extends keyof O["tables"] & string> {
 	 * be used straight away, before the database has seen it.
 	 */
 	create(
-		data: CreateInput<Schema<O, Tb>>,
+		data: CreateInput<Schema<O, Tb>, "accept">,
 		options: { id?: RecordIdValue } = {},
 	): Write<Tb, RowOf<O, Tb>> {
 		return this.#write(
@@ -548,8 +705,15 @@ export class TableWriter<O extends Orm, Tb extends keyof O["tables"] & string> {
 	}
 }
 
-/** Create a {@link Store} over an ORM. */
-export function createStore<O extends Orm>(
+/**
+ * Create a {@link Store} over an ORM.
+ *
+ * The bound is `Orm<any>`, which any ORM meets at once: checking an ORM of
+ * given tables against `Orm` itself relates their tables to `AnyTable[]`, which
+ * TypeScript 7 reports as infinitely circular (TS5114).
+ */
+// biome-ignore lint/suspicious/noExplicitAny: an ORM of any tables
+export function createStore<O extends Orm<any>>(
 	db: O,
 	options?: StoreOptions,
 ): Store<O> {

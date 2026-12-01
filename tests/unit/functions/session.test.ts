@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import {
 	__display,
 	displayContext,
@@ -8,6 +7,9 @@ import {
 	t,
 	table,
 } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Session functions", () => {
 	const user = table("user", {
@@ -16,7 +18,7 @@ describe("Session functions", () => {
 		created: t.date(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("session.db() generates session::db", () => {
 		const query = db.select("user").return((user) => ({

@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { edge, orm, t, table } from "../../../src";
 import { createVariableStore } from "../../../src/utils";
 import { actionable } from "../../../src/utils/actionable";
 import { __ctx, __display, __type } from "../../../src/utils/workable";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("derived-data caches", () => {
 	test("table schema and fields are built once", () => {
@@ -51,7 +53,7 @@ describe("variable store", () => {
 describe("actionable", () => {
 	// A field named like a function (`eq` exists on every type).
 	const thing = table("thing", { eq: t.string(), age: t.number() });
-	const db = orm(new Surreal(), thing);
+	const db = orm(client, thing);
 	const row = actionable({
 		[__ctx]: { orm: db, id: Symbol() },
 		[__type]: db.tables.thing.schema,

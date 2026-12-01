@@ -72,7 +72,7 @@ describe("set fields (integration)", () => {
 		const { surreal } = getTestDb();
 		try {
 			await surreal.query("CREATE doc:arr CONTENT $d", {
-				d: { ...base, tags: ["a"] },
+				bindings: { d: { ...base, tags: ["a"] } },
 			});
 			return true;
 		} catch {

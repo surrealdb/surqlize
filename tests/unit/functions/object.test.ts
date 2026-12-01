@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, object, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Object functions", () => {
 	const user = table("user", {
@@ -11,7 +13,7 @@ describe("Object functions", () => {
 		}),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("object.entries() generates object::entries", () => {
 		const query = db.select("user").return((user) => ({

@@ -32,12 +32,18 @@ import {
 	schemaDefaults,
 } from "./defaults.ts";
 import type { SetData } from "./modification-methods.ts";
+import type { DefaultEntry } from "./select.ts";
 import {
 	generateSetAssignments,
 	processSetOperators,
 	renderValue,
 } from "./utils.ts";
 import { computedFieldsOf, implicitFieldsOf } from "./validate-input.ts";
+import {
+	displayFetchedWrite,
+	fetchedWriteRow,
+	writeFetchPaths,
+} from "./write-fetch.ts";
 import type { FullWrite, WriteRow, WriteShape } from "./write-result.ts";
 
 /**
@@ -50,7 +56,9 @@ export class InsertQuery<
 	T extends keyof O["tables"] & string,
 	E extends AbstractType = O["tables"][T]["schema"],
 	W extends WriteShape = FullWrite,
-> extends Query<C, ArrayType<WriteRow<E, W, "create">>> {
+	/** The row the write returns, with the table's `withFetch()` relations resolved. */
+	FE extends AbstractType = DefaultEntry<O, T>,
+> extends Query<C, ArrayType<WriteRow<FE, W, "create">>> {
 	readonly [__ctx]: C;
 	private _data?: unknown | unknown[];
 	private _fields?: string[];
@@ -77,13 +85,20 @@ export class InsertQuery<
 		return this[__ctx].orm.tables[this.tb]!.schema as unknown as E;
 	}
 
-	get [__type](): ArrayType<WriteRow<E, W, "create">> {
+	get [__type](): ArrayType<WriteRow<FE, W, "create">> {
 		if (this._return && typeof this._return !== "string") {
-			return t.array(this._return[__type]) as ArrayType<
-				WriteRow<E, W, "create">
+			return t.array(this._return[__type]) as unknown as ArrayType<
+				WriteRow<FE, W, "create">
 			>;
 		}
-		return t.array(this.schema) as ArrayType<WriteRow<E, W, "create">>;
+		return t.array(
+			fetchedWriteRow(this[__ctx].orm, this.schema, this.fetchPaths()),
+		) as ArrayType<WriteRow<FE, W, "create">>;
+	}
+
+	/** The relations the result fetches: the table's `withFetch()` paths. */
+	private fetchPaths(): string[] {
+		return writeFetchPaths(this[__ctx].orm, this.tb, this._return, false);
 	}
 
 	/**
@@ -168,7 +183,8 @@ export class InsertQuery<
 		C,
 		T,
 		E,
-		{ keys: never; maybe: never; gone: never; mode: "patch" }
+		{ keys: never; maybe: never; gone: never; mode: "patch" },
+		FE
 	> {
 		if (this._ignore) {
 			throw new OrmError("Cannot use both ignore() and onDuplicate()");
@@ -185,7 +201,8 @@ export class InsertQuery<
 			C,
 			T,
 			E,
-			{ keys: never; maybe: never; gone: never; mode: "patch" }
+			{ keys: never; maybe: never; gone: never; mode: "patch" },
+			FE
 		>;
 	}
 
@@ -193,7 +210,7 @@ export class InsertQuery<
 	return<
 		P extends Inheritable<C>,
 		R extends InheritableIntoType<C, P> = InheritableIntoType<C, P>,
-	>(cb: (tb: Actionable<C, E>) => P): InsertQuery<O, C, T, R>;
+	>(cb: (tb: Actionable<C, E>) => P): InsertQuery<O, C, T, R, FullWrite, R>;
 	return(
 		value:
 			| "none"
@@ -314,6 +331,6 @@ export class InsertQuery<
 			query += /* surql */ ` TIMEOUT ${ctx.var(this._timeout)}`;
 		}
 
-		return `(${query})`;
+		return displayFetchedWrite(query, false, this.fetchPaths());
 	}
 }

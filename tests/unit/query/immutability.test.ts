@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, orm, t, table } from "../../../src";
 
 /**
@@ -15,7 +15,7 @@ describe("query builder immutability", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	/** Render a query and return the parameter values it bound. */
 	function boundValues(query: {

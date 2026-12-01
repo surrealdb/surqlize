@@ -1,4 +1,8 @@
-import { UnsuccessfulApiError } from "surrealdb";
+import { Effect } from "effect";
+import {
+	type SurrealDecodeError,
+	SurrealUnsuccessfulApiError,
+} from "surrealdb";
 import type {
 	ApiEndpointSchema,
 	ApiMethodDef,
@@ -7,7 +11,9 @@ import type {
 } from "../schema/api";
 import type { AbstractType } from "../types";
 import { checkValue, throwIfInvalid } from "../validation.ts";
-import type { SurrealConnection } from "./request.ts";
+import { decode, invokeApi } from "./core.ts";
+import { runFacade } from "./facade.ts";
+import type { RequestOptions, SurrealHandle } from "./request.ts";
 
 // ---------------------------------------------------------------------------
 // Type-level helpers
@@ -86,8 +92,8 @@ function isSuccess(status: number): boolean {
  * Created via `db.api()` on an {@link Orm} instance.
  *
  * A call whose status is outside 2xx rejects with the SDK's
- * `UnsuccessfulApiError`: its `response` holds the status, headers and the raw
- * body, which is not parsed against the declared response type.
+ * `SurrealUnsuccessfulApiError`, which holds the path, method, status, headers
+ * and the raw body, which is not parsed against the declared response type.
  *
  * @typeParam E - Tuple of {@link ApiEndpointSchema} types.
  */
@@ -95,9 +101,10 @@ export class ApiClient<E extends ApiEndpointSchema[] = ApiEndpointSchema[]> {
 	private schemas: Map<string, ApiMethods>;
 
 	constructor(
-		private readonly surreal: SurrealConnection,
+		private readonly surreal: SurrealHandle,
 		endpoints: E,
 		private readonly validate = false,
+		private readonly request: RequestOptions = {},
 	) {
 		this.schemas = new Map();
 		for (const ep of endpoints) {
@@ -124,31 +131,56 @@ export class ApiClient<E extends ApiEndpointSchema[] = ApiEndpointSchema[]> {
 		return body;
 	}
 
-	private async invoke<T>(
+	/**
+	 * Invoke the endpoint: the core's Effect of it, run on the ORM's client or
+	 * session. The request body is checked first when validation is on.
+	 */
+	private invoke<T>(
 		path: string,
 		method: HttpMethod,
 		body?: unknown,
 	): Promise<ApiResponse<T>> {
-		const request = this.getMethodDef(path, method)?.request;
-		if (this.validate && request) {
+		const check = (): void => {
+			const request = this.getMethodDef(path, method)?.request;
+			if (!this.validate || !request) return;
 			throwIfInvalid(
 				checkValue(request, body),
 				undefined,
 				`request body for ${method.toUpperCase()} ${path}`,
 			);
-		}
-		const sdkApi = this.surreal.api();
-		const response = (await sdkApi.invoke(path, {
-			method,
-			body,
-		})) as ApiResponse<unknown>;
-		// The declared response is the success type, so a failure body is left
-		// raw, in the error, instead of being parsed against it.
-		if (response.status !== undefined && !isSuccess(response.status)) {
-			throw new UnsuccessfulApiError(path, method, response);
-		}
-		response.body = this.parseBody(response.body, path, method);
-		return response as ApiResponse<T>;
+		};
+		return runFacade(this.surreal, this.request, (port) =>
+			Effect.flatMap(
+				invokeApi(path, method, body, check, port, {}),
+				(
+					response,
+				): Effect.Effect<
+					ApiResponse<T>,
+					SurrealUnsuccessfulApiError | SurrealDecodeError
+				> =>
+					// The declared response is the success type, so a failure body is
+					// left raw, in the error, instead of being parsed against it.
+					!response.ok || !isSuccess(response.status)
+						? Effect.fail(
+								new SurrealUnsuccessfulApiError({
+									path,
+									method,
+									status: response.status,
+									headers: response.headers,
+									body: response.body,
+								}),
+							)
+						: Effect.map(
+								// Parsed against the declared response type when there is one.
+								decode(0, () => this.parseBody(response.body, path, method)),
+								(parsed): ApiResponse<T> => ({
+									status: response.status,
+									headers: { ...response.headers },
+									body: parsed as T | undefined,
+								}),
+							),
+			),
+		);
 	}
 
 	// -------------------------------------------------------------------

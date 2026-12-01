@@ -4,6 +4,8 @@ export { applyOverlay } from "./overlay";
 export type {
 	ConnectionSignal,
 	QueryStoreDeps,
+	QueryStoreSettings,
+	QueryStoreSources,
 	StoreMode,
 	StoreSnapshot,
 } from "./query-store";

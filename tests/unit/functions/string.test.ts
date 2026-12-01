@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("String functions", () => {
 	const user = table("user", {
@@ -11,7 +13,7 @@ describe("String functions", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("search() generates the @@ operator", () => {
 		const query = db

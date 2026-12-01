@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal, Table } from "surrealdb";
+import { RecordId, Table } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	and,
@@ -31,7 +32,7 @@ describe("SELECT queries", () => {
 		author: t.record("user"),
 	});
 
-	const db = orm(new Surreal(), user, post);
+	const db = orm({} as SurrealConnection, user, post);
 
 	test("generates basic SELECT", () => {
 		const query = db.select("user");
@@ -40,6 +41,39 @@ describe("SELECT queries", () => {
 
 		expect(result).toContain("SELECT * FROM");
 		expect(Object.values(ctx.variables)).toContainEqual(new Table("user"));
+	});
+
+	// SurrealDB 3.0.x drops `id` from a record selected by its id inside the
+	// transaction that wrote it, so the id is named again as `id`.
+	test("a record selected by its id names that id again", () => {
+		const ctx = displayContext();
+		expect(db.select("user", "ada")[__display](ctx)).toBe(
+			"(SELECT *, $_v0 AS id FROM $_v0)",
+		);
+		expect(ctx.variables._v0).toEqual(new RecordId("user", "ada"));
+		expect(
+			db
+				.select(new RecordId("user", "ada"))
+				.only()
+				[__display](displayContext()),
+		).toBe("(SELECT *, $_v0 AS id FROM ONLY $_v0)");
+		expect(
+			db
+				.select("user", "ada")
+				.orderBy(($) => math.mean($.tags.len()))
+				[__display](displayContext()),
+		).toBe(
+			"(SELECT *, $_v0 AS id, math::mean(array::len($this.tags)) AS __order_0 OMIT __order_0 FROM $_v0 ORDER BY __order_0)",
+		);
+		expect(db.select("user")[__display](displayContext())).toBe(
+			"(SELECT * FROM $_v0)",
+		);
+		expect(
+			db
+				.select("user", "ada")
+				.return(($) => $.age)
+				[__display](displayContext()),
+		).not.toContain("AS id");
 	});
 
 	test("generates SELECT with WHERE", () => {
@@ -233,7 +267,7 @@ describe("SELECT ORDER BY", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("generates ORDER BY with string field ASC", () => {
 		const query = db.select("user").orderBy("age", "ASC");
@@ -347,7 +381,7 @@ describe("SELECT GROUP BY", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	// A grouped SELECT needs a return() projection: `SELECT *` cannot be
 	// aggregated, so the server rejects a grouped query without one.
@@ -419,7 +453,7 @@ describe("SELECT SPLIT", () => {
 		scores: t.array(t.number()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("generates SPLIT with single field", () => {
 		const query = db.select("user").split("tags");
@@ -448,7 +482,7 @@ describe("SELECT FETCH", () => {
 		author: t.record("user"),
 	});
 
-	const db = orm(new Surreal(), user, post);
+	const db = orm({} as SurrealConnection, user, post);
 
 	test("generates FETCH with single field", () => {
 		const query = db.select("post").fetch("author");
@@ -491,7 +525,7 @@ describe("SELECT FETCH nested resolution", () => {
 		moment: t.date(),
 	});
 
-	const db = orm(new Surreal(), author, product, purchased);
+	const db = orm({} as SurrealConnection, author, product, purchased);
 
 	const authorRid = new RecordId("author", "alice");
 	const productRid = new RecordId("product", "widget");
@@ -615,7 +649,7 @@ describe("SELECT clause ordering", () => {
 		tags: t.array(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("emits clauses in correct SurrealQL order", () => {
 		// SPLIT and GROUP BY are mutually exclusive, so this uses SPLIT alone.
@@ -753,7 +787,7 @@ describe("SELECT compound WHERE", () => {
 		tags: t.array(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("standalone and() with two conditions", () => {
 		const query = db
@@ -885,7 +919,7 @@ describe("SELECT GROUP and SPLIT projections", () => {
 		tags: t.array(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("GROUP ALL renders row fields bare, never as $this", () => {
 		const sql = db

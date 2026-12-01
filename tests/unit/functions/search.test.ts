@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import {
 	__display,
 	__type,
@@ -9,6 +8,9 @@ import {
 	t,
 	table,
 } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 type Equal<A, B> =
 	(<G>() => G extends A ? 1 : 2) extends <G>() => G extends B ? 1 : 2
@@ -24,7 +26,7 @@ describe("Search functions", () => {
 		body: t.string(),
 	});
 
-	const db = orm(new Surreal(), post);
+	const db = orm(client, post);
 
 	test("search.analyze() generates search::analyze", () => {
 		const query = db.select("post").return((post) => ({

@@ -10,6 +10,10 @@ export default defineConfig({
 		"react/index": "src/react/index.ts",
 		"solid/index": "src/solid/index.ts",
 		"vue/index": "src/vue/index.ts",
+		// `surqlize/effect`: the same builders, run as Effects of the SDK's core.
+		"effect/index": "src/effect/index.ts",
+		// `surqlize/surrealkit`: tables from a module effect-surrealkit generated.
+		"surrealkit/index": "src/surrealkit/index.ts",
 		migrate: "src/migrate.ts",
 		cli: "src/cli.ts",
 	},

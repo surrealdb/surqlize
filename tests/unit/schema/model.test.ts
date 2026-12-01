@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
 import { orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 type Equal<A, B> =
 	(<G>() => G extends A ? 1 : 2) extends <G>() => G extends B ? 1 : 2
@@ -72,7 +75,7 @@ describe("table() linked to a class", () => {
 	});
 
 	test("hydrates select results through the orm", () => {
-		const db = orm(new Surreal(), user);
+		const db = orm(client, user);
 		const [row] = db
 			.select("user")
 			.parse([
@@ -82,7 +85,7 @@ describe("table() linked to a class", () => {
 	});
 
 	test("binds class instances as plain objects", () => {
-		const db = orm(new Surreal(), user);
+		const db = orm(client, user);
 		const instance = Object.assign(new User(), {
 			given_name: "Ada",
 			family_name: "Lovelace",
@@ -107,7 +110,7 @@ describe("table() linked to a class: types", () => {
 	});
 
 	test("select results are typed as instances", () => {
-		const db = orm(new Surreal(), user);
+		const db = orm(client, user);
 		const q = db.select("user");
 		type Row = (typeof q)["type"][number];
 		const _getter: Equal<Row["fullName"], string> = true;

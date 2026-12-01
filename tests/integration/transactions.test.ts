@@ -171,5 +171,32 @@ describe("Transaction integration tests", () => {
 			expect(user2.length).toBe(1);
 			expect(user2[0]!.name.first).toBe("User");
 		});
+
+		// SurrealDB 3.0.x answers `SELECT * FROM user:tx_id` without the row's
+		// `id` when the record was written earlier in the same transaction.
+		test("a record selected by its id where it was written keeps its id", async () => {
+			const { db } = getTestDb();
+			const id = new RecordId("user", "tx_id");
+			const fields = {
+				name: { first: "Kept", last: "Id" },
+				age: 40,
+				email: "id@example.com",
+				created: new Date(),
+				updated: new Date(),
+			};
+
+			const [, batched] = await db.batch(
+				db.create("user", "tx_id").set(fields),
+				db.select(id),
+			);
+			expect(batched[0]?.id).toEqual(id);
+
+			const selected = await db.transaction(async (tx) => {
+				await tx.update("user", "tx_id").set({ age: 41 }).execute();
+				return tx.select("user", "tx_id").only().execute();
+			});
+			expect(selected?.id).toEqual(id);
+			expect(selected?.age).toBe(41);
+		});
 	});
 });

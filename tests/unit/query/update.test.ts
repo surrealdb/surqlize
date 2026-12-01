@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, orm, t, table } from "../../../src";
 
 describe("UPDATE queries", () => {
@@ -9,7 +9,7 @@ describe("UPDATE queries", () => {
 		email: t.string(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm({} as SurrealConnection, user);
 
 	test("folds unset() into the SET clause instead of emitting both", () => {
 		// `SET a = 1 UNSET b` is a parse error in SurrealQL — an UPDATE takes one

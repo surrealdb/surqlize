@@ -36,9 +36,15 @@ import {
 	type SetData,
 	type WriteData,
 } from "./modification-methods.ts";
+import type { DefaultEntry } from "./select.ts";
 import { resolveSubjectSchema } from "./subject.ts";
 import { andWhere } from "./utils.ts";
 import { validateWrite } from "./validate-input.ts";
+import {
+	displayFetchedWrite,
+	fetchedWriteRow,
+	writeFetchPaths,
+} from "./write-fetch.ts";
 import type {
 	FullWrite,
 	NoWrite,
@@ -59,8 +65,10 @@ export class UpsertQuery<
 		E extends AbstractType = O["tables"][T]["schema"],
 		Only extends boolean = false,
 		W extends WriteShape = NoWrite,
+		/** The row the write returns, with the table's `withFetch()` relations resolved. */
+		FE extends AbstractType = DefaultEntry<O, T>,
 	>
-	extends Query<C, QueryResult<WriteRow<E, W, "update">, Only>>
+	extends Query<C, QueryResult<WriteRow<FE, W, "update">, Only>>
 	implements ModificationState
 {
 	readonly [__ctx]: C;
@@ -101,21 +109,26 @@ export class UpsertQuery<
 		return resolveSubjectSchema(this[__ctx].orm, this.tb) as unknown as E;
 	}
 
-	get [__type](): QueryResult<WriteRow<E, W, "update">, Only> {
+	get [__type](): QueryResult<WriteRow<FE, W, "update">, Only> {
 		const schema =
 			this._return && typeof this._return !== "string"
 				? this._return[__type]
-				: this.schema;
+				: fetchedWriteRow(this[__ctx].orm, this.schema, this.fetchPaths());
 		return (this._only ? schema : t.array(schema)) as QueryResult<
-			WriteRow<E, W, "update">,
+			WriteRow<FE, W, "update">,
 			Only
 		>;
 	}
 
-	only(): UpsertQuery<O, C, T, E, true, W> {
+	/** The relations the result fetches: the table's `withFetch()` paths. */
+	private fetchPaths(): string[] {
+		return writeFetchPaths(this[__ctx].orm, this.tb, this._return, true);
+	}
+
+	only(): UpsertQuery<O, C, T, E, true, W, FE> {
 		return this.derive((next) => {
 			next._only = true;
-		}) as UpsertQuery<O, C, T, E, true, W>;
+		}) as UpsertQuery<O, C, T, E, true, W, FE>;
 	}
 
 	/**
@@ -124,16 +137,16 @@ export class UpsertQuery<
 	 */
 	set<const D extends E extends ObjectType ? Partial<SetData<E>> : never>(
 		data: D,
-	): UpsertQuery<O, C, T, E, Only, Written<W, "set", D>> {
+	): UpsertQuery<O, C, T, E, Only, Written<W, "set", D>, FE> {
 		return this.derive((next) => {
 			applySet(next, data as Record<string, unknown>);
-		}) as unknown as UpsertQuery<O, C, T, E, Only, Written<W, "set", D>>;
+		}) as unknown as UpsertQuery<O, C, T, E, Only, Written<W, "set", D>, FE>;
 	}
 
 	/** Replace the record with the given fields, so the other fields are gone. */
-	content<const D extends Partial<WriteData<E>>>(
+	content<const D extends Partial<WriteData<E, "accept">>>(
 		data: D,
-	): UpsertQuery<O, C, T, E, Only, Written<NoWrite, "replace", D>> {
+	): UpsertQuery<O, C, T, E, Only, Written<NoWrite, "replace", D>, FE> {
 		return this.derive((next) => {
 			applyContent(next, data);
 		}) as unknown as UpsertQuery<
@@ -142,16 +155,17 @@ export class UpsertQuery<
 			T,
 			E,
 			Only,
-			Written<NoWrite, "replace", D>
+			Written<NoWrite, "replace", D>,
+			FE
 		>;
 	}
 
-	merge<const D extends Partial<WriteData<E>>>(
+	merge<const D extends Partial<WriteData<E, "accept">>>(
 		data: D,
-	): UpsertQuery<O, C, T, E, Only, Written<W, "set", D>> {
+	): UpsertQuery<O, C, T, E, Only, Written<W, "set", D>, FE> {
 		return this.derive((next) => {
 			applyMerge(next, data);
-		}) as unknown as UpsertQuery<O, C, T, E, Only, Written<W, "set", D>>;
+		}) as unknown as UpsertQuery<O, C, T, E, Only, Written<W, "set", D>, FE>;
 	}
 
 	patch(
@@ -162,7 +176,8 @@ export class UpsertQuery<
 		T,
 		E,
 		Only,
-		{ keys: never; maybe: never; gone: never; mode: "patch" }
+		{ keys: never; maybe: never; gone: never; mode: "patch" },
+		FE
 	> {
 		return this.derive((next) => {
 			applyPatch(next, operations);
@@ -172,14 +187,15 @@ export class UpsertQuery<
 			T,
 			E,
 			Only,
-			{ keys: never; maybe: never; gone: never; mode: "patch" }
+			{ keys: never; maybe: never; gone: never; mode: "patch" },
+			FE
 		>;
 	}
 
 	/** Replace the record. The other fields of the record are gone. */
-	replace<const D extends Partial<WriteData<E>>>(
+	replace<const D extends Partial<WriteData<E, "accept">>>(
 		data: D,
-	): UpsertQuery<O, C, T, E, Only, Written<NoWrite, "replace", D>> {
+	): UpsertQuery<O, C, T, E, Only, Written<NoWrite, "replace", D>, FE> {
 		return this.derive((next) => {
 			applyReplace(next, data);
 		}) as unknown as UpsertQuery<
@@ -188,7 +204,8 @@ export class UpsertQuery<
 			T,
 			E,
 			Only,
-			Written<NoWrite, "replace", D>
+			Written<NoWrite, "replace", D>,
+			FE
 		>;
 	}
 
@@ -223,7 +240,8 @@ export class UpsertQuery<
 		T,
 		E,
 		Only,
-		{ keys: never; maybe: never; gone: never; mode: "patch" }
+		{ keys: never; maybe: never; gone: never; mode: "patch" },
+		FE
 	>;
 	return(mode: "none" | "before" | "after" | "diff"): this;
 	return<
@@ -231,7 +249,7 @@ export class UpsertQuery<
 		R extends InheritableIntoType<C, P> = InheritableIntoType<C, P>,
 	>(
 		cb: (tb: Actionable<C, WriteRow<E, W, "update">>) => P,
-	): UpsertQuery<O, C, T, R, Only, FullWrite>;
+	): UpsertQuery<O, C, T, R, Only, FullWrite, R>;
 	return(
 		value:
 			| "none"
@@ -313,6 +331,6 @@ export class UpsertQuery<
 			query += /* surql */ ` TIMEOUT ${ctx.var(this._timeout)}`;
 		}
 
-		return `(${query})`;
+		return displayFetchedWrite(query, this._only, this.fetchPaths());
 	}
 }

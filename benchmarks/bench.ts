@@ -11,7 +11,10 @@
  * per op, which is the most stable figure on a busy machine, and the median
  * alongside it. Numbers are only comparable on the same machine.
  */
+import { Layer } from "effect";
 import { RecordId, Surreal } from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+import * as TestTransport from "surrealdb/testing";
 import { and, edge, or, orm, t, table } from "../src";
 
 const TARGET_MS = 60;
@@ -67,7 +70,11 @@ const deepType = t.object({
 });
 const deep = table("deep", { root: deepType, label: t.string() });
 
-const db = orm(new Surreal(), user, post, tag, authored, tagged, wide, deep);
+// A client over the SDK's scripted transport: nothing is sent to a server.
+const surreal = await SurrealClient.connect(
+	Layer.provideMerge(Surreal.layer({}), TestTransport.layer()),
+);
+const db = orm(surreal, user, post, tag, authored, tagged, wide, deep);
 
 // Realistic, 10-field rows (with nesting) for the parse scenarios.
 const rowTable = table("row", {
@@ -335,3 +342,5 @@ if (jsonOut) {
 	await Bun.write(jsonOut, `${JSON.stringify(results, null, 2)}\n`);
 	console.log(`\nwrote ${jsonOut}`);
 }
+
+await surreal.close();

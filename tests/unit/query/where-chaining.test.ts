@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, displayContext, orm, t, table } from "../../../src";
 
 /**
@@ -13,7 +13,7 @@ const user = table("user", {
 	email: t.string(),
 });
 
-const db = orm(new Surreal(), user);
+const db = orm({} as SurrealConnection, user);
 
 const render = (q: unknown): string => {
 	const ctx = displayContext();

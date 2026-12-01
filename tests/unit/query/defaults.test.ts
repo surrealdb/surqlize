@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { type RecordId, Surreal } from "surrealdb";
+import type { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	displayContext,
@@ -24,7 +25,7 @@ const user = table("user", {
 	seen: t.date().default(expr("time::now()")),
 	bio: t.option(t.string()),
 });
-const db = orm(new Surreal(), user);
+const db = orm({} as SurrealConnection, user);
 
 function render(q: {
 	[__display]: (c: ReturnType<typeof displayContext>) => string;
@@ -80,7 +81,9 @@ describe("field defaults", () => {
 
 	test("CONTENT without expression defaults stays a single bound object", () => {
 		const plain = table("plain", { a: t.string(), b: t.number().default(1) });
-		const q = orm(new Surreal(), plain).create("plain").content({ a: "x" });
+		const q = orm({} as SurrealConnection, plain)
+			.create("plain")
+			.content({ a: "x" });
 		const { sql, vars } = render(q);
 		expect(sql).toBe("(CREATE $_v0 CONTENT $_v1)");
 		expect(vars._v1).toEqual({ a: "x", b: 1 });
@@ -121,7 +124,7 @@ describe("field defaults", () => {
 	test("function defaults are re-evaluated per query render", () => {
 		let n = 0;
 		const tb = table("counter", { n: t.number().default(() => ++n) });
-		const q = orm(new Surreal(), tb).create("counter");
+		const q = orm({} as SurrealConnection, tb).create("counter");
 		expect(render(q).vars._v1).toBe(1);
 		expect(render(q).vars._v1).toBe(2);
 	});
@@ -146,7 +149,9 @@ describe("field defaults", () => {
 	test("tables without defaults are untouched", () => {
 		const plain = table("p", { a: t.string() });
 		const { sql } = render(
-			orm(new Surreal(), plain).create("p").content({ a: "x" }),
+			orm({} as SurrealConnection, plain)
+				.create("p")
+				.content({ a: "x" }),
 		);
 		expect(sql).toBe("(CREATE $_v0 CONTENT $_v1)");
 	});

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import { __display, and, displayContext, orm, t, table } from "../../../src";
 
 const designer = table("designer", { name: t.string() });
@@ -35,7 +36,7 @@ const checkout = table("checkout", {
 });
 
 const db = orm(
-	new Surreal(),
+	{} as SurrealConnection,
 	designer,
 	product,
 	variant,

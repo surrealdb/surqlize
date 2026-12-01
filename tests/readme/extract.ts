@@ -12,11 +12,13 @@
  * - `known-bug`: the block is expected to fail to type-check because of a
  *   tracked library bug. The harness fails once it compiles, so the marker is
  *   removed when the bug is fixed.
+ * - `run`: the block must type-check, and is then run against the SurrealDB
+ *   server at `SURREAL_URL`: it must finish without throwing.
  *
  * Unknown modifiers throw, so a typo cannot silently turn a check off.
  */
 
-export type BlockMode = "check" | "illustrative" | "known-bug";
+export type BlockMode = "check" | "illustrative" | "known-bug" | "run";
 
 export interface ReadmeBlock {
 	/** 1-based position among the TypeScript blocks of the README. */
@@ -37,6 +39,7 @@ interface OpenFence {
 const MODIFIERS: Record<string, BlockMode> = {
 	illustrative: "illustrative",
 	"known-bug": "known-bug",
+	run: "run",
 };
 
 export function extractBlocks(markdown: string): ReadmeBlock[] {

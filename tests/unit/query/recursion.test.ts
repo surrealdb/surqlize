@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	__display,
 	displayContext,
@@ -21,7 +22,7 @@ const post = table("post", { title: t.string() });
 const knows = edge("person", "knows", "person", { since: t.number() });
 const wrote = edge("person", "wrote", "post", {});
 
-const db = orm(new Surreal(), person, post, knows, wrote);
+const db = orm({} as SurrealConnection, person, post, knows, wrote);
 
 const render = (q: {
 	[__display]: (ctx: ReturnType<typeof displayContext>) => string;

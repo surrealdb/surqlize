@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, t, table, vector } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Vector functions", () => {
 	const doc = table("doc", {
@@ -8,7 +10,7 @@ describe("Vector functions", () => {
 		age: t.number(),
 	});
 
-	const db = orm(new Surreal(), doc);
+	const db = orm(client, doc);
 
 	test("vector.dot() generates vector::dot", () => {
 		const query = db.select("doc").return((doc) => ({

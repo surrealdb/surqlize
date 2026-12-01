@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { t, table } from "../../src";
+import { Migrator } from "../../src/migrate";
 import { diff } from "../../src/migrator/diff";
 import { introspect } from "../../src/migrator/introspect";
 import { migrate, plan, rollback } from "../../src/migrator/migrate";
@@ -113,10 +115,13 @@ describe("Database-level definitions", () => {
 
 		/** The analyzer names the database has. */
 		async function analyzers(): Promise<string[]> {
-			const [info] =
-				await db().surreal.query<[{ analyzers: Record<string, string> }]>(
-					"INFO FOR DB;",
-				);
+			const [info] = await db().surreal.query("INFO FOR DB;", {
+				decoder: Schema.Tuple([
+					Schema.Struct({
+						analyzers: Schema.Record(Schema.String, Schema.String),
+					}),
+				]),
+			});
 			return Object.keys(info.analyzers).sort();
 		}
 
@@ -244,5 +249,41 @@ describe("Database-level definitions", () => {
 		expect(result?.up[0]).toContain("DEFINE ACCESS account");
 
 		expect((await plan(db().surreal, defs)).up).toEqual([]);
+	});
+
+	test("a record access verifying a key set with a block AUTHENTICATE converges", async () => {
+		// `?? THROW …` is stored as `?? (THROW …)`, so it is written that way here.
+		const defs = [
+			access("user_access", {
+				jwt: { url: "http://127.0.0.1:1/jwks" },
+				authenticate: `
+					LET $current = (SELECT userId, expiresAt FROM ONLY type::record('auth_session', $token.sid));
+					IF $current = NONE OR $current.expiresAt <= time::now() { THROW "No active session" };
+					RETURN (SELECT * FROM ONLY type::record('user', $current.userId)) ?? (THROW "No active session");
+				`,
+				duration: { session: "1h" },
+			}),
+		];
+
+		const result = await migrate(db().surreal, defs);
+		expect(result?.up[0]).toContain(
+			"TYPE RECORD WITH JWT URL 'http://127.0.0.1:1/jwks' AUTHENTICATE {",
+		);
+		expect((await plan(db().surreal, defs)).up).toEqual([]);
+		expect((await db().surreal.runEffect(Migrator.plan(defs))).hasChanges).toBe(
+			false,
+		);
+
+		const changed = [
+			access("user_access", {
+				jwt: { url: "http://127.0.0.1:1/jwks" },
+				authenticate: "$auth",
+				duration: { session: "1h" },
+			}),
+		];
+		expect((await plan(db().surreal, changed)).up).toHaveLength(1);
+		expect(
+			(await db().surreal.runEffect(Migrator.plan(changed))).up,
+		).toHaveLength(1);
 	});
 });

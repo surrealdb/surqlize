@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Schema } from "effect";
 import { RecordId } from "surrealdb";
 import { edge, expr, generateSchema, orm, t, table } from "../../src";
 import { withTestDb } from "./setup";
@@ -11,6 +12,16 @@ const user = table("user", {
 	tags: t.array(t.string()).default([]),
 	address: t.object({ city: t.string(), zip: t.string().default("00000") }),
 }).computed("shout", t.string(), (row) => row.name.uppercase());
+
+/** The rows of one `SELECT`, each an object. */
+const Rows = Schema.Tuple([
+	Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+]);
+
+/** The answer of `INFO FOR DB`, as far as these tests read it. */
+const DbInfo = Schema.Tuple([
+	Schema.Struct({ tables: Schema.Record(Schema.String, Schema.String) }),
+]);
 
 const team = table("team", { name: t.string() });
 const member = edge("user", "member", "team", { role: t.string() });
@@ -34,9 +45,9 @@ describe("applying a generated schema (integration)", () => {
 		await surreal.query(
 			'CREATE user:a CONTENT { name: "A", address: { city: "London" } }',
 		);
-		const [[row]] = await surreal.query<[Record<string, unknown>[]]>(
-			"SELECT * FROM user:a",
-		);
+		const [[row]] = await surreal.query("SELECT * FROM user:a", {
+			decoder: Rows,
+		});
 		expect(row).toMatchObject({
 			age: 18,
 			role: "member",
@@ -49,14 +60,12 @@ describe("applying a generated schema (integration)", () => {
 	test("a required field is enforced by the database", async () => {
 		const { surreal } = await apply();
 		await expect(
-			surreal
-				.query('CREATE user:a CONTENT { address: { city: "x" } }')
-				.collect(),
+			surreal.query('CREATE user:a CONTENT { address: { city: "x" } }'),
 		).rejects.toThrow();
 		await expect(
-			surreal
-				.query('CREATE user:b CONTENT { name: 5, address: { city: "x" } }')
-				.collect(),
+			surreal.query(
+				'CREATE user:b CONTENT { name: 5, address: { city: "x" } }',
+			),
 		).rejects.toThrow();
 	});
 
@@ -67,12 +76,10 @@ describe("applying a generated schema (integration)", () => {
 		);
 		await surreal.query("RELATE user:a->member->team:t SET role = 'owner'");
 		await expect(
-			surreal
-				.query("RELATE team:t->member->user:a SET role = 'owner'")
-				.collect(),
+			surreal.query("RELATE team:t->member->user:a SET role = 'owner'"),
 		).rejects.toThrow();
 		await expect(
-			surreal.query("CREATE member:loose SET role = 'x'").collect(),
+			surreal.query("CREATE member:loose SET role = 'x'"),
 		).rejects.toThrow();
 	});
 
@@ -92,10 +99,9 @@ describe("applying a generated schema (integration)", () => {
 		);
 		const { statements } = generateSchema(db);
 		await surreal.query(statements.map((s) => s.sql).join("\n"));
-		const [rows] = await surreal.query<[unknown[]]>("SELECT * FROM user");
+		const [rows] = await surreal.query("SELECT * FROM user");
 		expect(rows).toHaveLength(1);
-		const [info] =
-			await surreal.query<[{ tables: Record<string, string> }]>("INFO FOR DB");
+		const [info] = await surreal.query("INFO FOR DB", { decoder: DbInfo });
 		expect(Object.keys(info?.tables ?? {}).sort()).toEqual([
 			"member",
 			"team",
@@ -106,11 +112,9 @@ describe("applying a generated schema (integration)", () => {
 	test("a table rejects a field the schema does not declare, unless it is schemaless", async () => {
 		const full = await apply();
 		await expect(
-			full.surreal
-				.query(
-					'CREATE user:a CONTENT { name: "A", address: { city: "x" }, extra: 1 }',
-				)
-				.collect(),
+			full.surreal.query(
+				'CREATE user:a CONTENT { name: "A", address: { city: "x" }, extra: 1 }',
+			),
 		).rejects.toThrow(/extra/);
 	});
 
@@ -119,9 +123,9 @@ describe("applying a generated schema (integration)", () => {
 		await surreal.query(
 			'CREATE user:a CONTENT { name: "A", address: { city: "x" }, extra: 1 }',
 		);
-		const [[row]] = await surreal.query<[Record<string, unknown>[]]>(
-			"SELECT * FROM user:a",
-		);
+		const [[row]] = await surreal.query("SELECT * FROM user:a", {
+			decoder: Rows,
+		});
 		expect(row).toHaveProperty("extra", 1);
 	});
 
@@ -136,10 +140,9 @@ describe("applying a generated schema (integration)", () => {
 		// `team.name` stayed a number, as it was defined; the rest was created.
 		await surreal.query("CREATE team:a CONTENT { name: 5 }");
 		await expect(
-			surreal.query("CREATE team:b CONTENT { name: 'x' }").collect(),
+			surreal.query("CREATE team:b CONTENT { name: 'x' }"),
 		).rejects.toThrow();
-		const [info] =
-			await surreal.query<[{ tables: Record<string, string> }]>("INFO FOR DB");
+		const [info] = await surreal.query("INFO FOR DB", { decoder: DbInfo });
 		expect(Object.keys(info?.tables ?? {})).toContain("user");
 	});
 

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 type Equal<A, B> =
 	(<G>() => G extends A ? 1 : 2) extends <G>() => G extends B ? 1 : 2
@@ -14,7 +16,7 @@ describe("option.map()", () => {
 		bio: t.option(t.string()),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("guards the option with IS NONE instead of the invalid ? operator", () => {
 		const query = db.select("user").return((u) => ({

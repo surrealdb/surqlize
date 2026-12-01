@@ -1,6 +1,9 @@
 import { describe, test } from "bun:test";
-import { type Duration, type RecordId, Surreal, type Uuid } from "surrealdb";
+import type { Duration, RecordId, Uuid } from "surrealdb";
 import { __type, duration, orm, rand, session, vector } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 // Type-level checks: each assertion fails `tsc` if the declared return type of
 // a standalone function drifts from what SurrealDB returns for it. The runtime
@@ -13,7 +16,7 @@ type Equal<A, B> =
 const assertType = <_T extends true>() => {};
 type InferOf<X> = X extends { [__type]: { infer: infer I } } ? I : never;
 
-const db = orm(new Surreal());
+const db = orm(client);
 const src = db.value(1);
 const vec = db.value([1, 2, 3]);
 

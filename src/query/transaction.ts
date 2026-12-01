@@ -1,6 +1,12 @@
-import type { SurrealSession, SurrealTransaction } from "surrealdb";
 import { OrmError } from "../error.ts";
 import type { CreateSchemaLookup } from "../schema/lookup.ts";
+import {
+	commitModelTransactionLifecycle,
+	invalidateModelTransactionLifecycle,
+	type ModelRuntimeContext,
+	type ModelTransactionLifecycle,
+	registerModelContext,
+} from "../schema/model.ts";
 import {
 	type AnyTable,
 	type MappedTables,
@@ -8,28 +14,48 @@ import {
 	type OrmOptions,
 } from "../schema/orm.ts";
 import type { Query } from "./abstract.ts";
+import type { SurrealTransactionHandle } from "./request.ts";
 
 /**
- * A transaction that wraps a server-side `SurrealTransaction`.
+ * How a {@link Transaction} ends: what `commit()` and `cancel()` call. The
+ * SDK's `withTransaction` commits when its body resolves and cancels when it
+ * rejects, so these settle the body that holds the transaction open.
+ */
+export type TransactionControl = {
+	readonly commit: () => Promise<unknown>;
+	readonly cancel: () => Promise<unknown>;
+};
+
+/**
+ * A transaction on the server, run through the SDK's `withTransaction`.
  *
  * Provides the same query-builder methods as `Orm` (select, create, insert,
  * update, upsert, delete, relate) but routes all queries through the
  * transaction. Call `commit()` to apply changes or `cancel()` to discard them.
  */
 export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
-	private _transaction: SurrealTransaction;
+	private readonly _handle: SurrealTransactionHandle;
+	private readonly _control: TransactionControl;
 
 	constructor(
-		transaction: SurrealTransaction,
+		handle: SurrealTransactionHandle,
+		control: TransactionControl,
 		tables: MappedTables<T>,
 		lookup: CreateSchemaLookup<T>,
 		options: OrmOptions = {},
+		/** What the transaction's records share; see {@link ModelTransactionLifecycle}. */
+		private readonly _models?: ModelTransactionLifecycle,
 	) {
-		// Cast SurrealTransaction as SurrealSession — safe because the only method
-		// Query.execute() calls on it is .query(), which both SurrealSession and
-		// SurrealTransaction inherit from SurrealQueryable.
-		super(transaction as unknown as SurrealSession, tables, lookup, options);
-		this._transaction = transaction;
+		super(handle, tables, lookup, options);
+		this._handle = handle;
+		this._control = control;
+	}
+
+	/** A record read through this transaction: it moves to the parent ORM on commit. */
+	[registerModelContext](context: ModelRuntimeContext): void {
+		if (this._models?.state !== "active") return;
+		context.lifecycle = this._models;
+		this._models.contexts.add(context);
 	}
 
 	/**
@@ -41,19 +67,27 @@ export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
 	 * doubt.
 	 */
 	override withSignal(signal: AbortSignal | undefined): Transaction<T> {
+		const bound = super.withSignal(signal);
 		return new Transaction<T>(
-			this._transaction.withSignal(signal),
+			this._handle,
+			this._control,
 			this.tables,
 			this.lookup,
-			{ validate: this.validation },
+			{ validate: this.validation, request: bound.request },
+			this._models,
 		);
 	}
 
 	/** A handle on this same transaction with input validation switched on or off. */
 	override validated(enabled = true): Transaction<T> {
-		return new Transaction<T>(this._transaction, this.tables, this.lookup, {
-			validate: enabled,
-		});
+		return new Transaction<T>(
+			this._handle,
+			this._control,
+			this.tables,
+			this.lookup,
+			{ validate: enabled, request: this.request },
+			this._models,
+		);
 	}
 
 	/**
@@ -68,17 +102,35 @@ export class Transaction<T extends AnyTable[] = AnyTable[]> extends Orm<T> {
 		);
 	}
 
+	/** Not available inside a transaction: transactions cannot be nested. */
+	override transaction(): never {
+		throw new OrmError(
+			"transaction() cannot be used inside a transaction: transactions cannot be nested.",
+		);
+	}
+
 	/**
 	 * Commit this transaction to the datastore, applying all changes.
 	 */
-	async commit(): Promise<void> {
-		await this._transaction.commit();
+	commit(): Promise<void> {
+		return this._control.commit().then(
+			() => {
+				if (this._models) commitModelTransactionLifecycle(this._models);
+			},
+			(error: unknown) => {
+				if (this._models) invalidateModelTransactionLifecycle(this._models);
+				throw error;
+			},
+		);
 	}
 
 	/**
 	 * Cancel this transaction, discarding all changes.
 	 */
-	async cancel(): Promise<void> {
-		await this._transaction.cancel();
+	cancel(): Promise<void> {
+		// The records refuse their helpers whether or not the cancel succeeds:
+		// what they read is not known to have been kept.
+		if (this._models) invalidateModelTransactionLifecycle(this._models);
+		return this._control.cancel().then(() => undefined);
 	}
 }

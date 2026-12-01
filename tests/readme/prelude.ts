@@ -8,10 +8,26 @@
  * can be used without a snippet declaring it. A snippet that needs a field
  * with a different type from the one here declares its own table.
  */
-import { Surreal } from "surrealdb";
-import { edge, orm, t, table } from "../../src";
+import { Effect, Layer, Redacted } from "effect";
+import { edge, orm, t, table } from "surqlize";
+import {
+	Auth,
+	Database,
+	isWebSocketUrl,
+	Namespace,
+	Surreal,
+	type WebSocketUrl,
+} from "surrealdb";
+import { SurrealClient } from "surrealdb/promise";
+import * as TestTransport from "surrealdb/testing";
 
-export const surreal = new Surreal();
+/**
+ * A client over the SDK's scripted transport, so that the README harness
+ * needs no server: the snippets are type-checked, and nothing is sent.
+ */
+export const surreal = await SurrealClient.connect(
+	Layer.provideMerge(Surreal.layer({}), TestTransport.layer()),
+);
 
 export const user = table("user", {
 	name: t.string(),
@@ -110,4 +126,29 @@ export const db = orm(
 	follows,
 	knows,
 	purchased,
+);
+
+/** The server the `run` blocks are run against: `SURREAL_URL`, or `ws://localhost:8000`. */
+function serverUrl(): WebSocketUrl {
+	const url = process.env.SURREAL_URL || "ws://localhost:8000";
+	if (!isWebSocketUrl(url)) throw new Error(`SURREAL_URL is not ws://: ${url}`);
+	return url;
+}
+
+/**
+ * The Effect examples' client: the SDK's WebSocket layer, as the README builds
+ * it, on the server and in the namespace and database the harness gives when it
+ * runs the `run` blocks. It reads them when it is built, so that importing the
+ * prelude connects to nothing.
+ */
+export const layer = Layer.unwrap(
+	Effect.sync(() =>
+		Surreal.layerWebSocket(serverUrl(), {
+			namespace: Namespace(process.env.README_NAMESPACE ?? "app"),
+			database: Database(process.env.README_DATABASE ?? "main"),
+			auth: Auth.provider(
+				Effect.succeed({ username: "root", password: Redacted.make("root") }),
+			),
+		}),
+	),
 );

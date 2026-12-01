@@ -1,4 +1,6 @@
+import { Cause, Effect, Stream, SubscriptionRef } from "effect";
 import type { LiveMessage } from "../query/live";
+import { setNow } from "./state";
 
 /**
  * What a {@link QueryStore} holds. A new object is produced whenever it
@@ -89,6 +91,36 @@ export type QueryStoreDeps<T> = {
 	debounceMs: number;
 };
 
+/**
+ * How a {@link QueryStore} reads and watches its query, as Effects: the core's
+ * form of {@link QueryStoreDeps}' `fetch` and `live`, which the store made by
+ * {@link Store.query} gives.
+ */
+export type QueryStoreSources<T> = {
+	/** Run the query: its rows. */
+	readonly fetch: Effect.Effect<T[], unknown>;
+	/** Subscribe to every change of the table: a function that stops. */
+	live(
+		handler: (message: LiveMessage<T>) => void,
+	): Effect.Effect<() => void, unknown>;
+};
+
+/** What a {@link QueryStore} is given beside how it reads and watches its query. */
+export type QueryStoreSettings<T> = Omit<QueryStoreDeps<T>, "fetch" | "live">;
+
+/** The Effects of the Promise functions of `deps`. A Promise is what a caller gives. */
+const sourcesOf = <T>(deps: QueryStoreDeps<T>): QueryStoreSources<T> => ({
+	fetch: Effect.tryPromise({
+		try: () => deps.fetch(),
+		catch: (error) => error,
+	}),
+	live: (handler) =>
+		Effect.tryPromise({
+			try: () => deps.live(handler),
+			catch: (error) => error,
+		}),
+});
+
 const LOADING: StoreSnapshot<never> = Object.freeze({ status: "loading" });
 
 /**
@@ -101,9 +133,12 @@ const LOADING: StoreSnapshot<never> = Object.freeze({ status: "loading" });
  * StrictMode does this) does not tear down and set up the live query.
  */
 export class QueryStore<T> {
-	#snapshot: StoreSnapshot<T> = LOADING;
+	/** The snapshot: a new one is set whenever it changes. */
+	readonly #state: SubscriptionRef.SubscriptionRef<StoreSnapshot<T>> =
+		Effect.runSync(SubscriptionRef.make<StoreSnapshot<T>>(LOADING));
 	readonly #listeners = new Set<() => void>();
 	readonly #rows = new Map<string, T>();
+	readonly #sources: QueryStoreSources<T>;
 
 	#running = false;
 	/** The live query could not be registered, so the store is not running. */
@@ -124,13 +159,24 @@ export class QueryStore<T> {
 	/** Distinguishes a load that was superseded by a restart. */
 	#epoch = 0;
 
-	constructor(private readonly deps: QueryStoreDeps<T>) {
+	readonly #deps: QueryStoreSettings<T>;
+
+	/** A store over `deps`, whose `fetch` and `live` are Promises. */
+	constructor(deps: QueryStoreDeps<T>);
+	/** A store whose query is read and watched by the Effects of `sources`. */
+	constructor(deps: QueryStoreSettings<T>, sources: QueryStoreSources<T>);
+	constructor(
+		deps: QueryStoreSettings<T> | QueryStoreDeps<T>,
+		sources?: QueryStoreSources<T>,
+	) {
+		this.#deps = deps;
+		this.#sources = sources ?? sourcesOf(deps as QueryStoreDeps<T>);
 		deps.registerStop?.(() => this.#stop());
 	}
 
 	/** The table this query reads. */
 	get table(): string | undefined {
-		return this.deps.table;
+		return this.#deps.table;
 	}
 
 	/** Subscribe to changes of the snapshot. Returns a function that unsubscribes. */
@@ -138,7 +184,7 @@ export class QueryStore<T> {
 		this.#listeners.add(listener);
 		clearTimeout(this.#idle);
 		this.#idle = undefined;
-		if (!this.#running) void this.#start();
+		if (!this.#running) Effect.runFork(this.#start());
 		return () => {
 			this.#listeners.delete(listener);
 			if (this.#listeners.size === 0) this.#scheduleStop();
@@ -146,7 +192,22 @@ export class QueryStore<T> {
 	};
 
 	/** The current snapshot. The same object is returned until something changes. */
-	getSnapshot = (): StoreSnapshot<T> => this.#snapshot;
+	getSnapshot = (): StoreSnapshot<T> => SubscriptionRef.getUnsafe(this.#state);
+
+	/**
+	 * The snapshots, as a `Stream`: the current one, then each new one. Running
+	 * it subscribes, which starts the query; ending it unsubscribes, and the
+	 * query stops once nothing else holds it.
+	 */
+	readonly changes: Stream.Stream<StoreSnapshot<T>> = Stream.unwrap(
+		Effect.as(
+			Effect.acquireRelease(
+				Effect.sync(() => this.subscribe(() => {})),
+				(unsubscribe) => Effect.sync(unsubscribe),
+			),
+			SubscriptionRef.changes(this.#state),
+		),
+	);
 
 	/**
 	 * Run the query again now and replace the result with what it returns. A
@@ -154,21 +215,27 @@ export class QueryStore<T> {
 	 * again instead.
 	 */
 	refetch(): Promise<void> {
-		if (this.#failedToStart) return this.#start();
-		return this.#load();
+		return Effect.runPromise(this.refetchEffect);
+	}
+
+	/** {@link refetch}, as an Effect. */
+	get refetchEffect(): Effect.Effect<void> {
+		return Effect.suspend(() =>
+			this.#failedToStart ? this.#start() : this.#load(),
+		);
 	}
 
 	#publish(next: StoreSnapshot<T>): void {
-		this.#snapshot = next;
+		setNow(this.#state, next);
 		for (const listener of [...this.#listeners]) listener();
 	}
 
 	/** Publish the result, with the pending writes applied on top of it. */
 	#publishView(): void {
-		const direct = this.deps.mode === "direct";
+		const direct = this.#deps.mode === "direct";
 		let data = direct ? [...this.#rows.values()] : [...this.#base];
-		if (this.deps.overlay) data = this.deps.overlay.apply(data, direct);
-		if (direct && this.deps.sort) data.sort(this.deps.sort);
+		if (this.#deps.overlay) data = this.#deps.overlay.apply(data, direct);
+		if (direct && this.#deps.sort) data.sort(this.#deps.sort);
 		this.#publish(
 			Object.freeze({
 				status: "success",
@@ -190,24 +257,24 @@ export class QueryStore<T> {
 	acknowledge(change: { key: string; row?: unknown }): void {
 		if (change.row === undefined) {
 			this.#rows.delete(change.key);
-			this.#base = this.#base.filter((r) => this.deps.keyOf(r) !== change.key);
+			this.#base = this.#base.filter((r) => this.#deps.keyOf(r) !== change.key);
 			return;
 		}
 		const row = change.row as T;
-		if (this.deps.mode === "direct") {
+		if (this.#deps.mode === "direct") {
 			this.#rows.set(change.key, row);
 			return;
 		}
 		// A filtered result: the row belongs in it only if it passes the filter.
-		const member = this.deps.membership?.(row);
-		const present = this.#base.some((r) => this.deps.keyOf(r) === change.key);
+		const member = this.#deps.membership?.(row);
+		const present = this.#base.some((r) => this.#deps.keyOf(r) === change.key);
 		if (member === false) {
-			this.#base = this.#base.filter((r) => this.deps.keyOf(r) !== change.key);
+			this.#base = this.#base.filter((r) => this.#deps.keyOf(r) !== change.key);
 		} else if (present) {
 			this.#base = this.#base.map((r) =>
-				this.deps.keyOf(r) === change.key ? this.#accepted(r, row) : r,
+				this.#deps.keyOf(r) === change.key ? this.#accepted(r, row) : r,
 			);
-		} else if (member === true && this.deps.insertable) {
+		} else if (member === true && this.#deps.insertable) {
 			this.#base = [...this.#base, row];
 		}
 	}
@@ -215,7 +282,7 @@ export class QueryStore<T> {
 	/** The row `held` becomes when the database accepts a write that returned `row`. */
 	#accepted(held: T, row: T): T {
 		// The rows of a plain filter are whole table rows, so the result replaces them.
-		if (this.deps.membership) return row;
+		if (this.#deps.membership) return row;
 		const kept = Object.assign(
 			Object.create(Object.getPrototypeOf(held)),
 			held,
@@ -228,60 +295,84 @@ export class QueryStore<T> {
 		return kept;
 	}
 
-	async #start(): Promise<void> {
-		this.#running = true;
-		this.#failedToStart = false;
-		const epoch = ++this.#epoch;
-		// Notifications that arrive before the first result are kept and applied on
-		// top of it, so a change made while the query runs is not lost.
-		this.#buffer = [];
-		try {
-			const stop = await this.deps.live((message) => this.#onMessage(message));
-			if (!this.#running || epoch !== this.#epoch) {
-				stop();
-				return;
-			}
-			this.#stopLive = stop;
-			this.#stopConnection = this.deps.onConnection?.((signal) =>
-				this.#onConnection(signal),
-			);
-			this.#stopOverlay = this.deps.overlay?.subscribe(() => {
-				if (this.#snapshot.status === "success") this.#publishView();
-			});
-			await this.#load();
-		} catch (error) {
-			if (epoch === this.#epoch) {
-				// Nothing was registered, so the store is not running: the next
-				// subscriber, or refetch(), starts it over.
-				this.#running = false;
-				this.#failedToStart = true;
-				this.#buffer = undefined;
-				this.#publish(Object.freeze({ status: "error", error }));
-			}
-		}
+	#start(): Effect.Effect<void> {
+		return Effect.suspend(() => {
+			this.#running = true;
+			this.#failedToStart = false;
+			const epoch = ++this.#epoch;
+			// Notifications that arrive before the first result are kept and applied on
+			// top of it, so a change made while the query runs is not lost.
+			this.#buffer = [];
+			return this.#sources
+				.live((message) => this.#onMessage(message))
+				.pipe(
+					Effect.flatMap((stop) => {
+						if (!this.#running || epoch !== this.#epoch) {
+							stop();
+							return Effect.void;
+						}
+						this.#stopLive = stop;
+						this.#stopConnection = this.#deps.onConnection?.((signal) =>
+							this.#onConnection(signal),
+						);
+						this.#stopOverlay = this.#deps.overlay?.subscribe(() => {
+							if (this.getSnapshot().status === "success") this.#publishView();
+						});
+						return this.#load();
+					}),
+					Effect.catchCause((cause) =>
+						Effect.sync(() => {
+							if (epoch !== this.#epoch) return;
+							// Nothing was registered, so the store is not running: the next
+							// subscriber, or refetch(), starts it over.
+							this.#running = false;
+							this.#failedToStart = true;
+							this.#buffer = undefined;
+							this.#publish(
+								Object.freeze({ status: "error", error: Cause.squash(cause) }),
+							);
+						}),
+					),
+				);
+		});
 	}
 
-	async #load(): Promise<void> {
-		if (this.#loading) {
-			// A load is running; run once more when it ends so nothing is missed.
-			this.#dirty = true;
-			return;
-		}
-		this.#loading = true;
-		const epoch = this.#epoch;
-		try {
-			do {
+	#load(): Effect.Effect<void> {
+		return Effect.suspend(() => {
+			if (this.#loading) {
+				// A load is running; run once more when it ends so nothing is missed.
+				this.#dirty = true;
+				return Effect.void;
+			}
+			this.#loading = true;
+			const epoch = this.#epoch;
+			/** One read: whether to read again, for a change that came meanwhile. */
+			const read = Effect.suspend(() => {
 				this.#dirty = false;
 				this.#buffer ??= [];
-				const rows = await this.deps.fetch();
-				if (epoch !== this.#epoch || !this.#running) return;
-				this.#accept(rows);
-			} while (this.#dirty && this.#running);
-		} catch (error) {
-			if (epoch === this.#epoch) this.#failLoad(error);
-		} finally {
-			this.#loading = false;
-		}
+				return Effect.map(this.#sources.fetch, (rows) => {
+					if (epoch !== this.#epoch || !this.#running) return false;
+					this.#accept(rows);
+					return this.#dirty && this.#running;
+				});
+			});
+			const reads: Effect.Effect<void, unknown> = Effect.flatMap(
+				read,
+				(again) => (again ? reads : Effect.void),
+			);
+			return reads.pipe(
+				Effect.catchCause((cause) =>
+					Effect.sync(() => {
+						if (epoch === this.#epoch) this.#failLoad(Cause.squash(cause));
+					}),
+				),
+				Effect.ensuring(
+					Effect.sync(() => {
+						this.#loading = false;
+					}),
+				),
+			);
+		});
 	}
 
 	/** Make `rows` the result, with the notifications that arrived while it was read on top. */
@@ -289,13 +380,13 @@ export class QueryStore<T> {
 		const buffered = this.#buffer ?? [];
 		this.#buffer = undefined;
 		this.#stale = false;
-		if (this.deps.mode === "refetch") {
+		if (this.#deps.mode === "refetch") {
 			this.#base = rows;
 			this.#publishView();
 			return;
 		}
 		this.#rows.clear();
-		for (const row of rows) this.#rows.set(this.deps.keyOf(row), row);
+		for (const row of rows) this.#rows.set(this.#deps.keyOf(row), row);
 		for (const message of buffered) this.#apply(message);
 		this.#publishView();
 	}
@@ -303,15 +394,16 @@ export class QueryStore<T> {
 	#failLoad(error: unknown): void {
 		this.#buffer = undefined;
 		// A refresh that fails keeps the data it has; only a first load is an error.
-		if (this.#snapshot.status === "success") this.#publishStale(true);
+		if (this.getSnapshot().status === "success") this.#publishStale(true);
 		else this.#publish(Object.freeze({ status: "error", error }));
 	}
 
 	#publishStale(stale: boolean): void {
 		this.#stale = stale;
-		if (this.#snapshot.status !== "success") return;
-		if (this.#snapshot.stale === stale) return;
-		this.#publish(Object.freeze({ ...this.#snapshot, stale }));
+		const snapshot = this.getSnapshot();
+		if (snapshot.status !== "success") return;
+		if (snapshot.stale === stale) return;
+		this.#publish(Object.freeze({ ...snapshot, stale }));
 	}
 
 	#onMessage(message: LiveMessage<T>): void {
@@ -324,7 +416,7 @@ export class QueryStore<T> {
 			);
 			return;
 		}
-		if (this.deps.mode === "refetch") {
+		if (this.#deps.mode === "refetch") {
 			this.#scheduleRefetch();
 		} else if (this.#buffer) {
 			this.#buffer.push(message);
@@ -336,7 +428,7 @@ export class QueryStore<T> {
 
 	#apply(message: LiveMessage<T>): void {
 		if (message.action === "KILLED") return;
-		const key = this.deps.keyOfId(message.recordId);
+		const key = this.#deps.keyOfId(message.recordId);
 		if (message.action === "DELETE") this.#rows.delete(key);
 		else this.#rows.set(key, message.value);
 	}
@@ -349,8 +441,8 @@ export class QueryStore<T> {
 		clearTimeout(this.#debounce);
 		this.#debounce = setTimeout(() => {
 			this.#debounce = undefined;
-			void this.#load();
-		}, this.deps.debounceMs);
+			Effect.runFork(this.#load());
+		}, this.#deps.debounceMs);
 	}
 
 	#onConnection(signal: ConnectionSignal): void {
@@ -360,13 +452,13 @@ export class QueryStore<T> {
 			// Changes made while the connection was down were not delivered, so the
 			// result is read again rather than assumed to be current.
 			this.#buffer = [];
-			void this.#load();
+			Effect.runFork(this.#load());
 		}
 	}
 
 	#scheduleStop(): void {
 		clearTimeout(this.#idle);
-		this.#idle = setTimeout(() => this.#stop(), this.deps.idleMs);
+		this.#idle = setTimeout(() => this.#stop(), this.#deps.idleMs);
 	}
 
 	#stop(): void {
@@ -389,7 +481,7 @@ export class QueryStore<T> {
 		this.#loading = false;
 		this.#dirty = false;
 		this.#stale = false;
-		this.#snapshot = LOADING;
-		this.deps.onDispose?.();
+		setNow(this.#state, LOADING);
+		this.#deps.onDispose?.();
 	}
 }

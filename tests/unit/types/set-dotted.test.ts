@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
 import { __display, displayContext, edge, orm, t, table } from "../../../src";
 import { OrmError } from "../../../src/error";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 /**
  * Compile-time checks for dotted keys in `.set()` (`{ "name.first": "Ada" }`).
@@ -17,7 +20,7 @@ const user = table("user", {
 
 const person = table("person", { name: t.string() });
 
-const db = orm(new Surreal(), user);
+const db = orm(client, user);
 
 function render(query: unknown) {
 	const ctx = displayContext();
@@ -58,7 +61,7 @@ describe("dotted keys in set()", () => {
 		const meta = edge("person", "knows", "person", {
 			detail: t.object({ note: t.string() }),
 		});
-		const people = orm(new Surreal(), person, meta);
+		const people = orm(client, person, meta);
 		expect(() =>
 			people
 				.relate(
@@ -77,7 +80,7 @@ describe("dotted keys in set()", () => {
 		const meta = edge("person", "knows", "person", {
 			detail: t.object({ note: t.string() }),
 		});
-		const people = orm(new Surreal(), person, meta);
+		const people = orm(client, person, meta);
 		const q = people
 			.relate("knows", new RecordId("person", "a"), new RecordId("person", "b"))
 			.set({ detail: { note: "a" }, "detail.note": "b" });
@@ -102,7 +105,7 @@ describe("dotted keys in set()", () => {
 		const place = table("place", {
 			address: t.option(t.object({ city: t.string() })),
 		});
-		const places = orm(new Surreal(), place);
+		const places = orm(client, place);
 
 		places.update("place").set({ "address.city": "Paris" });
 		places.update("place").set({

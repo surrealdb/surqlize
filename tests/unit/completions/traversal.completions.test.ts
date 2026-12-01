@@ -3,7 +3,8 @@ import { expectCompletions, warmCompletions } from "./harness";
 
 const SCHEMA = `
 import { ANY, edge, orm, t, table } from "./src";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { testClient } from "./tests/unit/client";
 
 const user = table("user", { name: t.string(), age: t.number() });
 const post = table("post", { title: t.string() });
@@ -14,7 +15,8 @@ const tagged = edge("post", "tagged", "tag", {});
 // A polymorphic edge: in ∈ {post, user}, out ∈ {tag, topic}.
 const mentioned = edge(["post", "user"], "mentioned", ["tag", "topic"], {});
 
-const db = orm(new Surreal(), user, post, tag, topic, authored, tagged, mentioned);
+declare const client: Awaited<ReturnType<typeof testClient>>;
+const db = orm(client, user, post, tag, topic, authored, tagged, mentioned);
 void [db, ANY, RecordId];
 `;
 

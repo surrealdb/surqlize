@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { RecordId, Surreal } from "surrealdb";
+import { RecordId } from "surrealdb";
+import type { SurrealConnection } from "../../../src";
 import {
 	type CreateInput,
 	edge,
@@ -41,7 +42,7 @@ const valid = {
 	tags: ["a", "b"],
 };
 
-const raw = orm(new Surreal(), user, knows);
+const raw = orm({} as SurrealConnection, user, knows);
 const db = raw.validated();
 
 function issuesOf(fn: () => unknown) {

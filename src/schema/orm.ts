@@ -1,20 +1,40 @@
 import {
+	type Bindings,
+	type Classifier,
 	Duration,
+	type Err,
 	GeometryPoint,
+	type Ok,
 	RecordId,
 	type RecordIdValue,
+	type Statement,
+	type Tagged,
 	Uuid,
 } from "surrealdb";
 import { OrmError } from "../error";
 import type { Query } from "../query/abstract";
 import { ApiClient } from "../query/api";
 import { BatchQuery } from "../query/batch";
+import {
+	type AnyStatement,
+	executeStatement,
+	executeText,
+	runFunction,
+} from "../query/core";
 import { CreateQuery } from "../query/create";
 import { DeleteQuery } from "../query/delete";
+import { runFacade, runTransaction } from "../query/facade";
 import { InsertQuery } from "../query/insert";
 import { LiveQuery } from "../query/live";
 import { type RelateEndpoint, RelateQuery } from "../query/relate";
-import type { SurrealConnection } from "../query/request";
+import {
+	type AnyConnection,
+	addSignal,
+	type RequestOptions,
+	type SurrealConnection,
+	type SurrealHandle,
+	sessionOf,
+} from "../query/request";
 import { SelectQuery } from "../query/select";
 import type { Transaction } from "../query/transaction";
 import { UpdateQuery } from "../query/update";
@@ -50,7 +70,15 @@ import type { ApiEndpointSchema } from "./api";
 import { EdgeSchema } from "./edge";
 import type { FunctionCallable, InferParams } from "./function";
 import { type CreateSchemaLookup, createLookupFromSchemas } from "./lookup";
-import { TableSchema } from "./table";
+import {
+	type AnyModelConstructor,
+	type BoundModelConstructor,
+	bindModelClass,
+	commitModelTransactionLifecycle,
+	createModelTransactionLifecycle,
+	invalidateModelTransactionLifecycle,
+} from "./model";
+import { type AttachedModelOf, TableSchema } from "./table";
 
 /** Union type representing any table or edge schema. */
 export type AnyTable<Tb extends string = string> =
@@ -73,6 +101,8 @@ export type SchemaMap = Record<string, AnyTable>;
 export type OrmOptions = {
 	/** Validate written data against the table schema before sending it. */
 	validate?: boolean;
+	/** How every query of the ORM is sent: the signals of `withSignal()`. */
+	request?: RequestOptions;
 };
 
 // Convert the union of a schema map's values into a tuple so the object form of
@@ -182,6 +212,72 @@ function typeFromValue(value: unknown): AbstractType {
 	}
 }
 
+/** The names of the tables bound to a class, those `db.model()` takes. */
+export type ModelTableNames<Tables> = {
+	[K in keyof Tables & string]: [AttachedModelOf<Tables[K]>] extends [never]
+		? never
+		: K;
+}[keyof Tables & string];
+
+/**
+ * `db.model(tb)`, typed: the class bound to table `tb`, its static queries on
+ * this ORM. See {@link Orm.model}.
+ */
+export type ModelRegistry<
+	T extends AnyTable[],
+	C extends SurrealHandle = SurrealHandle,
+> = {
+	model<Tb extends ModelTableNames<MappedTables<T>>>(
+		tb: Tb,
+	): BoundModelConstructor<
+		AttachedModelOf<MappedTables<T>[Tb]> & AnyModelConstructor,
+		MappedTables<T>[Tb],
+		Orm<T, C>
+	>;
+	/** {@link Orm.validated}, keeping `model()`. */
+	validated(enabled?: boolean): OrmWithModels<T, C>;
+	/** {@link Orm.withSignal}, keeping `model()`. */
+	withSignal(signal: AbortSignal | undefined): OrmWithModels<T, C>;
+	/** {@link Orm.transaction}, whose transaction has `model()` typed. */
+	transaction<R>(
+		cb: (tx: TransactionWithModels<T, C>) => Promise<R>,
+	): Promise<R>;
+	/** {@link Orm.transaction}, whose transaction has `model()` typed. */
+	transaction(): Promise<TransactionWithModels<T, C>>;
+};
+
+/**
+ * A transaction of an ORM {@link orm} returned: `tx.model(tb)` typed, as
+ * `db.model(tb)` is, its queries on the transaction.
+ */
+export type TransactionWithModels<
+	T extends AnyTable[],
+	C extends SurrealHandle = SurrealHandle,
+> = {
+	model<Tb extends ModelTableNames<MappedTables<T>>>(
+		tb: Tb,
+	): BoundModelConstructor<
+		AttachedModelOf<MappedTables<T>[Tb]> & AnyModelConstructor,
+		MappedTables<T>[Tb],
+		Orm<T, C>
+	>;
+	withSignal(signal: AbortSignal | undefined): TransactionWithModels<T, C>;
+	validated(enabled?: boolean): TransactionWithModels<T, C>;
+} & Transaction<T>;
+
+/**
+ * What {@link orm} returns: the ORM, with `db.model(tb)` typed. The registry
+ * comes first so that its `validated()` and `withSignal()` are the ones a call
+ * resolves to.
+ */
+export type OrmWithModels<
+	T extends AnyTable[],
+	C extends SurrealHandle = SurrealHandle,
+> = ModelRegistry<T, C> & Orm<T, C>;
+
+/** Each ORM handle's bound model classes, by table: one class per handle and table. */
+const modelCaches = new WeakMap<object, Map<string, AnyModelConstructor>>();
+
 /**
  * The main ORM entry point. Provides type-safe query builders for all
  * registered tables and edges.
@@ -189,20 +285,35 @@ function typeFromValue(value: unknown): AbstractType {
  * Use the {@link orm} factory function to create instances rather than
  * calling the constructor directly.
  */
-export class Orm<T extends AnyTable[] = AnyTable[]> {
+export class Orm<
+	T extends AnyTable[] = AnyTable[],
+	// `out`: the connection is only read, as `surreal`. Declaring it spares the
+	// checker from measuring the variance of `C` through every query type an
+	// ORM builds, which TypeScript 7 reports as infinitely circular (TS5114)
+	// on an awaited query.
+	out C extends SurrealHandle = SurrealHandle,
+> {
 	/**
 	 * Whether queries check the data they write against the table schema before
 	 * sending it. Off by default; see {@link Orm.validated}.
 	 */
 	readonly validation: boolean;
 
+	/** How every query of this ORM is sent: the signals of {@link Orm.withSignal}. */
+	readonly request: RequestOptions;
+
 	constructor(
-		public readonly surreal: SurrealConnection,
+		/**
+		 * The connection this ORM sends through, typed as it was passed to
+		 * {@link orm}: the SDK's client or session, with all of its calls.
+		 */
+		public readonly surreal: C,
 		public readonly tables: MappedTables<T>,
 		public readonly lookup: CreateSchemaLookup<T>,
 		options: OrmOptions = {},
 	) {
 		this.validation = options.validate ?? false;
+		this.request = options.request ?? {};
 	}
 
 	/**
@@ -219,9 +330,46 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 	 * await db.create("user").content({ name: 42 }); // throws ValidationError
 	 * ```
 	 */
-	validated(enabled = true): Orm<T> {
-		return new Orm<T>(this.surreal, this.tables, this.lookup, {
+	/**
+	 * The class bound to table `tb` ({@link TableSchema.attach}), with its static
+	 * queries (`select`, `create`, `insert`, `update`, `upsert`, `delete`) on
+	 * this ORM. The records they read are bound to it too, so each can
+	 * `select()`, `update()` and `delete()` itself and reach it as `$orm`. Each
+	 * ORM handle keeps its own class, so a query never takes another's
+	 * connection.
+	 */
+	// Typed by {@link ModelRegistry} on what `orm()` returns: typed here, its
+	// return type would make TypeScript measure `Orm`'s variance through every
+	// query type a model builds.
+	model(tb: never): unknown;
+	model(tb: string): unknown {
+		let cache = modelCaches.get(this);
+		if (!cache) {
+			cache = new Map();
+			modelCaches.set(this, cache);
+		}
+		const cached = cache.get(tb);
+		if (cached) return cached;
+
+		const schema = (this.tables as Record<string, AnyTable | undefined>)[tb];
+		if (!(schema instanceof TableSchema) || !schema.attachedModel) {
+			throw new OrmError(
+				`Cannot get a model for table "${tb}": the ORM has no model class attached`,
+			);
+		}
+		const model = bindModelClass(
+			schema.attachedModel as AnyModelConstructor,
+			this as unknown as Orm,
+			tb as never,
+		) as unknown as AnyModelConstructor;
+		cache.set(tb, model);
+		return model;
+	}
+
+	validated(enabled = true): Orm<T, C> {
+		return new Orm<T, C>(this.surreal, this.tables, this.lookup, {
 			validate: enabled,
+			request: this.request,
 		});
 	}
 
@@ -254,9 +402,7 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 	 * await db.defineComputed();
 	 * ```
 	 */
-	async defineComputed(
-		...tables: (keyof this["tables"] & string)[]
-	): Promise<void> {
+	defineComputed(...tables: (keyof this["tables"] & string)[]): Promise<void> {
 		const names = tables.length > 0 ? tables : Object.keys(this.tables);
 		const statements = names.flatMap((name) => {
 			const schema = (this.tables as Record<string, AnyTable>)[name];
@@ -264,8 +410,11 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 				? schema.computedStatements(this)
 				: [];
 		});
-		if (statements.length === 0) return;
-		await this.surreal.query(`${statements.join(";\n")};`);
+		if (statements.length === 0) return Promise.resolve();
+		const text = `${statements.join(";\n")};`;
+		return runFacade(this.surreal, this.request, (port) =>
+			executeText(text, port, {}),
+		);
 	}
 
 	/**
@@ -578,23 +727,64 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 	 * const result = await db.run(greet, ["world"]); // typed as string
 	 * ```
 	 */
-	async run<P extends AbstractType[], R extends AbstractType>(
+	run<P extends AbstractType[], R extends AbstractType>(
 		fn: FunctionCallable<P, R>,
 		args?: InferParams<P>,
 	): Promise<R["infer"]> {
 		const schema = fn.schema;
-		if (this.validation) {
+		const check = (): void => {
+			if (!this.validation) return;
 			throwIfInvalid(
 				checkArgs(schema.params, args ?? []),
 				undefined,
 				`arguments for fn::${schema.name}`,
 			);
-		}
-		const result = await this.surreal.run(
-			`fn::${schema.name}`,
-			args as unknown[] | undefined,
+		};
+		return runFacade(this.surreal, this.request, (port) =>
+			runFunction(
+				schema.name,
+				args as unknown[] | undefined,
+				schema.returns,
+				check,
+				port,
+				{},
+			),
 		);
-		return schema.returns.parse(result);
+	}
+
+	/**
+	 * Run a statement of the SDK's protocol, version 1, through the SDK's
+	 * `execute`, on this ORM's connection or transaction and with its signals.
+	 * The statement is a surqlize query's, from {@link Query.statement}, or any
+	 * other producer's; the arguments are those its `bind` takes, and the result
+	 * is what its `decode` gives.
+	 *
+	 * ```ts
+	 * const adults = db.select("user").where((u) => u.age.gte(18)).statement();
+	 * const users = await db.execute(adults); // typed as `await` of the query is
+	 * ```
+	 *
+	 * It rejects with what the SDK's `execute` fails with: a failure of the
+	 * transport, a hook's error, or what the statement's `classify` made of the
+	 * server's failure.
+	 *
+	 * Its binding and decoding need no service, as a surqlize query's do: they
+	 * are values or tagged failures, not Effects. The ORM does not know which
+	 * services its connection's layer provided; `surqlize/effect` runs one that
+	 * needs them.
+	 */
+	execute<Args extends readonly unknown[], A, F extends Classifier>(
+		statement: Statement<
+			Args,
+			Ok<Bindings> | Err<Tagged>,
+			Ok<A> | Err<Tagged>,
+			F
+		>,
+		...args: NoInfer<Args>
+	): Promise<A> {
+		return runFacade(this.surreal, this.request, (port) =>
+			executeStatement(statement as AnyStatement<A>, args, port, {}),
+		);
 	}
 
 	/**
@@ -616,7 +806,12 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 	 * ```
 	 */
 	api<E extends ApiEndpointSchema[]>(...endpoints: E) {
-		return new ApiClient(this.surreal, endpoints, this.validation);
+		return new ApiClient(
+			this.surreal,
+			endpoints,
+			this.validation,
+			this.request,
+		);
 	}
 
 	/**
@@ -637,13 +832,11 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 	 * Aborting means "stop waiting", and nothing more: a write that was already
 	 * sent may or may not have been applied.
 	 */
-	withSignal(signal: AbortSignal | undefined): Orm<T> {
-		return new Orm<T>(
-			this.surreal.withSignal(signal),
-			this.tables,
-			this.lookup,
-			{ validate: this.validation },
-		);
+	withSignal(signal: AbortSignal | undefined): Orm<T, C> {
+		return new Orm<T, C>(this.surreal, this.tables, this.lookup, {
+			validate: this.validation,
+			request: addSignal(this.request, signal),
+		});
 	}
 
 	/**
@@ -660,7 +853,7 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 	 */
 	// biome-ignore lint/suspicious/noExplicitAny: required for generic constraint flexibility
 	batch<Q extends Query<any, any>[]>(...queries: Q): BatchQuery<Q> {
-		return new BatchQuery(this.surreal, queries);
+		return new BatchQuery(this.surreal, queries, this.request);
 	}
 
 	/**
@@ -685,27 +878,42 @@ export class Orm<T extends AnyTable[] = AnyTable[]> {
 	transaction(): Promise<Transaction<T>>;
 
 	// Method
-	async transaction<R>(
+	transaction<R>(
 		cb?: (tx: Transaction<T>) => Promise<R>,
 	): Promise<Transaction<T> | R> {
 		// Dynamic import to avoid circular dependency
 		// (Transaction extends Orm)
-		const { Transaction: Tx } = await import("../query/transaction");
-		const surrealTx = await this.surreal.beginTransaction();
-		const tx = new Tx<T>(surrealTx, this.tables, this.lookup, {
-			validate: this.validation,
+		// The records a model reads in the transaction move to this ORM when it
+		// commits, and refuse their helpers when it is cancelled or fails.
+		const models = createModelTransactionLifecycle(this);
+		return import("../query/transaction").then(({ Transaction: Tx }) => {
+			const run = runTransaction<Transaction<T>, R>(
+				sessionOf(this.surreal, "transaction()"),
+				this.request,
+				(handle, control) =>
+					new Tx<T>(
+						handle,
+						control,
+						this.tables,
+						this.lookup,
+						{ validate: this.validation, request: this.request },
+						models,
+					),
+				cb,
+			);
+			// The manual form ends at the transaction's commit() or cancel().
+			if (!cb) return run;
+			return run.then(
+				(result) => {
+					commitModelTransactionLifecycle(models);
+					return result;
+				},
+				(error: unknown) => {
+					invalidateModelTransactionLifecycle(models);
+					throw error;
+				},
+			);
 		});
-
-		if (!cb) return tx;
-
-		try {
-			const result = await cb(tx);
-			await tx.commit();
-			return result;
-		} catch (e) {
-			await tx.cancel();
-			throw e;
-		}
 	}
 }
 
@@ -731,14 +939,17 @@ function isSchemaMap(value: unknown): value is SchemaMap {
  * object — both produce an identical, fully typed ORM. Tables are always
  * addressed by their `tb` name in queries, regardless of how they are passed.
  *
- * @param surreal - An active SurrealDB session, or a request scope made with
- *   `withSignal()`.
+ * @param surreal - A client from `SurrealClient.connect` of `surrealdb/promise`,
+ *   or a session its `newSession()` or a session's `fork()` gives. Its layer
+ *   must provide live queries and interactive transactions, as a WebSocket
+ *   client's does; a client over HTTP does not compile.
  * @param tables - One or more {@link TableSchema} or {@link EdgeSchema} definitions.
  * @returns An {@link Orm} instance with query builders scoped to the provided schemas.
  *
  * @example Individual arguments
  * ```ts
- * const db = orm(new Surreal(), user, post, authored);
+ * const surreal = await SurrealClient.connect("ws://localhost:8000");
+ * const db = orm(surreal, user, post, authored);
  * const users = await db.select("user");
  * ```
  *
@@ -750,21 +961,41 @@ function isSchemaMap(value: unknown): value is SchemaMap {
  *
  * // src/db.ts
  * import * as schema from "../database/schema";
- * const db = orm(new Surreal(), schema);
+ * const db = orm(surreal, schema);
  * const users = await db.select("user");
  * ```
  */
-export function orm<T extends AnyTable[]>(
-	surreal: SurrealConnection,
+export function orm<C extends AnyConnection, T extends AnyTable[]>(
+	surreal: C,
 	...tables: T
-): Orm<T>;
-export function orm<S extends SchemaMap>(
-	surreal: SurrealConnection,
+): OrmWithModels<T, C>;
+export function orm<C extends AnyConnection, S extends SchemaMap>(
+	surreal: C,
 	schema: S,
-): Orm<SchemaMapTables<S>>;
+): OrmWithModels<SchemaMapTables<S>, C>;
+/**
+ * The form `Parameters<typeof orm>` reads, the last: its connection is the
+ * type a WebSocket client has. A call with schemas resolves to a form above.
+ */
 export function orm(
 	surreal: SurrealConnection,
 	...args: AnyTable[] | [SchemaMap]
+): Orm;
+export function orm(
+	surreal: AnyConnection,
+	...args: AnyTable[] | [SchemaMap]
+): Orm {
+	return ormOver(surreal, args);
+}
+
+/**
+ * The {@link Orm} over `surreal` of the schemas `args` gives, as `orm()` takes
+ * them: one by one, or in a {@link SchemaMap}. `surqlize/effect` makes its
+ * builders' ORM with it.
+ */
+export function ormOver(
+	surreal: SurrealHandle,
+	args: AnyTable[] | [SchemaMap],
 ): Orm {
 	const tables: AnyTable[] =
 		args.length === 1 && isSchemaMap(args[0])

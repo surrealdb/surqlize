@@ -2,10 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
 	DateTime,
 	Decimal,
-	QueryError,
 	RecordId,
-	ServerError,
-	Surreal,
+	SurrealQueryError,
+	SurrealThrownError,
 	Uuid,
 } from "surrealdb";
 import {
@@ -13,6 +12,7 @@ import {
 	memoryStorage,
 	orm,
 	type StoreOptions,
+	type SurrealConnection,
 	t,
 	table,
 } from "../../../src";
@@ -29,7 +29,7 @@ const doc = table("doc", {
 
 /** A store over an ORM that is not connected: asking for a query only renders it. */
 function render() {
-	const db = orm(new Surreal(), doc);
+	const db = orm({} as SurrealConnection, doc);
 	const store = createStore(db);
 	return {
 		store,
@@ -259,12 +259,19 @@ describe("Store.dispose", () => {
 	});
 });
 
-const conflict = () =>
-	new QueryError({
-		kind: "Query",
-		message: "Transaction conflict: Write conflict, retry the transaction",
-		details: { kind: "TransactionConflict" },
+const queryError = (message: string, kind?: string) =>
+	new SurrealQueryError({
+		code: -32000,
+		message,
+		details: kind === undefined ? undefined : ({ kind } as never),
+		statement: undefined,
 	});
+
+const conflict = () =>
+	queryError(
+		"Transaction conflict: Write conflict, retry the transaction",
+		"TransactionConflict",
+	);
 
 describe("Store write failures", () => {
 	const write = (db: never) =>
@@ -282,13 +289,14 @@ describe("Store write failures", () => {
 
 	test("any other refusal from the database still drops the write", async () => {
 		for (const error of [
-			new ServerError({ kind: "Thrown", message: "refused" }),
-			new QueryError({
-				kind: "Query",
-				message: "x",
-				details: { kind: "NotExecuted" },
+			new SurrealThrownError({
+				code: -32000,
+				message: "refused",
+				details: undefined,
+				statement: undefined,
 			}),
-			new QueryError({ kind: "Query", message: "Transaction conflict: retry" }),
+			queryError("x", "NotExecuted"),
+			queryError("Transaction conflict: retry"),
 		]) {
 			const { db, state } = fakeDb(() => error);
 			await expect(write(db).committed).rejects.toBe(error);

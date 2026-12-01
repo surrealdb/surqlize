@@ -43,7 +43,13 @@ import {
 	type SetData,
 	type WriteData,
 } from "./modification-methods.ts";
+import type { DefaultEntry } from "./select.ts";
 import { validateWrite } from "./validate-input.ts";
+import {
+	displayFetchedWrite,
+	fetchedWriteRow,
+	writeFetchPaths,
+} from "./write-fetch.ts";
 import type {
 	FullWrite,
 	NoWrite,
@@ -83,6 +89,7 @@ type ReturnModeOf<M extends string> = M extends "none" | "before" ? M : "row";
 /** The result of a RELATE that returns `Mode`, see {@link RelateReturnMode}. */
 type RelateResult<
 	E extends AbstractType,
+	FE extends AbstractType,
 	W extends WriteShape,
 	Only extends boolean,
 	Mode extends RelateReturnMode,
@@ -92,7 +99,7 @@ type RelateResult<
 		: ArrayType<NeverType>
 	: Mode extends "before"
 		? QueryResult<OptionType<WriteRow<E, W, "relate">>, Only>
-		: QueryResult<WriteRow<E, W, "relate">, Only>;
+		: QueryResult<WriteRow<FE, W, "relate">, Only>;
 
 /**
  * A fluent RELATE query builder for creating graph edges between records.
@@ -109,8 +116,10 @@ export class RelateQuery<
 		Only extends boolean = false,
 		W extends WriteShape = NoWrite,
 		Mode extends RelateReturnMode = "row",
+		/** The row the write returns, with the table's `withFetch()` relations resolved. */
+		FE extends AbstractType = DefaultEntry<O, Edge>,
 	>
-	extends Query<C, RelateResult<E, W, Only, Mode>>
+	extends Query<C, RelateResult<E, FE, W, Only, Mode>>
 	implements ModificationState
 {
 	readonly [__ctx]: C;
@@ -142,7 +151,7 @@ export class RelateQuery<
 		return this[__ctx].orm.tables[this.edge]!.schema as unknown as E;
 	}
 
-	get [__type](): RelateResult<E, W, Only, Mode> {
+	get [__type](): RelateResult<E, FE, W, Only, Mode> {
 		let type: AbstractType;
 		if (this._return === "none") {
 			type = this._only ? t.option(t.never()) : t.array(t.never());
@@ -150,24 +159,29 @@ export class RelateQuery<
 			const row =
 				this._return && typeof this._return !== "string"
 					? this._return[__type]
-					: this.schema;
+					: fetchedWriteRow(this[__ctx].orm, this.schema, this.fetchPaths());
 			// A RELATE creates its edge, so RETURN BEFORE has no state to give: NONE.
 			const element = this._return === "before" ? t.option(row) : row;
 			type = this._only ? element : t.array(element);
 		}
-		return type as unknown as RelateResult<E, W, Only, Mode>;
+		return type as unknown as RelateResult<E, FE, W, Only, Mode>;
 	}
 
-	only(): RelateQuery<O, C, Edge, E, true, W, Mode> {
+	/** The relations the result fetches: the edge table's `withFetch()` paths. */
+	private fetchPaths(): string[] {
+		return writeFetchPaths(this[__ctx].orm, this.edge, this._return, false);
+	}
+
+	only(): RelateQuery<O, C, Edge, E, true, W, Mode, FE> {
 		return this.derive((next) => {
 			next._only = true;
-		}) as RelateQuery<O, C, Edge, E, true, W, Mode>;
+		}) as RelateQuery<O, C, Edge, E, true, W, Mode, FE>;
 	}
 
 	/** Set fields on the edge. Fields that are not set are absent from the result. */
 	set<const D extends E extends ObjectType ? Partial<SetData<E>> : never>(
 		data: D & OrphanDottedKeys<D>,
-	): RelateQuery<O, C, Edge, E, Only, Written<W, "set", D>, Mode> {
+	): RelateQuery<O, C, Edge, E, Only, Written<W, "set", D>, Mode, FE> {
 		assertDottedRootsSupplied(data as Record<string, unknown>);
 		return this.derive((next) => {
 			applySet(next, data as Record<string, unknown>);
@@ -178,25 +192,26 @@ export class RelateQuery<
 			E,
 			Only,
 			Written<W, "set", D>,
-			Mode
+			Mode,
+			FE
 		>;
 	}
 
 	content(
 		data: E extends ObjectType
-			? Omit<CreateInput<E>, "in" | "out">
-			: E["infer"],
-	): RelateQuery<O, C, Edge, E, Only, FullWrite, Mode> {
+			? Omit<CreateInput<E, "accept">, "in" | "out">
+			: E["accept"],
+	): RelateQuery<O, C, Edge, E, Only, FullWrite, Mode, FE> {
 		return this.derive((next) => {
 			applyContent(next, data);
 			// A full record is checked strictly: every field is there.
 			next._lenient = false;
-		}) as unknown as RelateQuery<O, C, Edge, E, Only, FullWrite, Mode>;
+		}) as unknown as RelateQuery<O, C, Edge, E, Only, FullWrite, Mode, FE>;
 	}
 
-	merge<const D extends Partial<WriteData<E>>>(
+	merge<const D extends Partial<WriteData<E, "accept">>>(
 		data: D,
-	): RelateQuery<O, C, Edge, E, Only, Written<W, "set", D>, Mode> {
+	): RelateQuery<O, C, Edge, E, Only, Written<W, "set", D>, Mode, FE> {
 		return this.derive((next) => {
 			applyMerge(next, data);
 		}) as unknown as RelateQuery<
@@ -206,7 +221,8 @@ export class RelateQuery<
 			E,
 			Only,
 			Written<W, "set", D>,
-			Mode
+			Mode,
+			FE
 		>;
 	}
 
@@ -219,7 +235,8 @@ export class RelateQuery<
 		E,
 		Only,
 		{ keys: never; maybe: never; gone: never; mode: "patch" },
-		Mode
+		Mode,
+		FE
 	> {
 		return this.derive((next) => {
 			applyPatch(next, operations);
@@ -230,14 +247,24 @@ export class RelateQuery<
 			E,
 			Only,
 			{ keys: never; maybe: never; gone: never; mode: "patch" },
-			Mode
+			Mode,
+			FE
 		>;
 	}
 
 	/** Replace the edge's data. REPLACE does not apply defaults, so only the given fields are known. */
-	replace<const D extends Partial<WriteData<E>>>(
+	replace<const D extends Partial<WriteData<E, "accept">>>(
 		data: D,
-	): RelateQuery<O, C, Edge, E, Only, Written<NoWrite, "replace", D>, Mode> {
+	): RelateQuery<
+		O,
+		C,
+		Edge,
+		E,
+		Only,
+		Written<NoWrite, "replace", D>,
+		Mode,
+		FE
+	> {
 		return this.derive((next) => {
 			applyReplace(next, data);
 		}) as unknown as RelateQuery<
@@ -247,19 +274,31 @@ export class RelateQuery<
 			E,
 			Only,
 			Written<NoWrite, "replace", D>,
-			Mode
+			Mode,
+			FE
 		>;
 	}
 
-	return(mode: "none"): RelateQuery<O, C, Edge, E, Only, W, "none">;
-	return(mode: "before"): RelateQuery<O, C, Edge, E, Only, W, "before">;
-	return(mode: "after" | "diff"): RelateQuery<O, C, Edge, E, Only, W, "row">;
+	return(mode: "none"): RelateQuery<O, C, Edge, E, Only, W, "none", FE>;
+	return(mode: "before"): RelateQuery<O, C, Edge, E, Only, W, "before", FE>;
+	return(
+		mode: "after" | "diff",
+	): RelateQuery<O, C, Edge, E, Only, W, "row", FE>;
 	return<M extends "none" | "before" | "after" | "diff">(
 		mode: M,
-	): RelateQuery<O, C, Edge, E, Only, W, ReturnModeOf<M>>;
+	): RelateQuery<O, C, Edge, E, Only, W, ReturnModeOf<M>, FE>;
 	return<P extends Inheritable<C>>(
 		cb: (record: Actionable<C, WriteRow<E, W, "relate">>) => P,
-	): RelateQuery<O, C, Edge, InheritableIntoType<C, P>, Only, FullWrite>;
+	): RelateQuery<
+		O,
+		C,
+		Edge,
+		InheritableIntoType<C, P>,
+		Only,
+		FullWrite,
+		"row",
+		InheritableIntoType<C, P>
+	>;
 	return(
 		value:
 			| "none"
@@ -352,6 +391,6 @@ export class RelateQuery<
 			query += /* surql */ ` TIMEOUT ${ctx.var(this._timeout)}`;
 		}
 
-		return `(${query})`;
+		return displayFetchedWrite(query, this._only, this.fetchPaths());
 	}
 }

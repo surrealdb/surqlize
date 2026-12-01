@@ -59,9 +59,9 @@ export function generateSchema(
 			...schemaStatements(schema, {
 				overwrite: true,
 				tables: orm.tables as Record<string, DefinableSchema>,
+				orm,
 			}).map((s) => retarget(s, overwrite)),
 		);
-		statements.push(...computedStatements(orm, schema, overwrite));
 		skip(schema, skipped);
 	}
 	return { statements, skipped };
@@ -78,20 +78,6 @@ function retarget(
 				...statement,
 				sql: statement.sql.replace(" OVERWRITE ", " IF NOT EXISTS "),
 			};
-}
-
-function computedStatements(
-	// biome-ignore lint/suspicious/noExplicitAny: accepts an ORM over any tables
-	orm: Orm<any>,
-	schema: DefinableSchema,
-	overwrite: boolean,
-): SchemaStatement[] {
-	if (!("computedStatements" in schema)) return [];
-	return schema.computedStatements(orm).map((sql) => ({
-		kind: "field" as const,
-		name: `${schema.tb}.${sql.match(/FIELD (?:OVERWRITE|IF NOT EXISTS) (\S+) ON/)?.[1] ?? "?"}`,
-		sql: `${overwrite ? sql : sql.replace("OVERWRITE", "IF NOT EXISTS")};`,
-	}));
 }
 
 /** Record what a table declares that its statements leave out. */

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Surreal } from "surrealdb";
 import { __display, displayContext, orm, parse, t, table } from "../../../src";
+import { testClient } from "../client";
+
+const client = await testClient();
 
 describe("Parse functions", () => {
 	const user = table("user", {
@@ -9,7 +11,7 @@ describe("Parse functions", () => {
 		created: t.date(),
 	});
 
-	const db = orm(new Surreal(), user);
+	const db = orm(client, user);
 
 	test("parse.emailHost() generates parse::email::host", () => {
 		const query = db.select("user").return((user) => ({

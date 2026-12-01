@@ -1,4 +1,6 @@
+import { Deferred, Effect, Exit, type Stream, SubscriptionRef } from "effect";
 import { decode, encode } from "./codec";
+import { setNow } from "./state";
 
 /** One write waiting to be sent. */
 export type OutboxOp = {
@@ -23,14 +25,15 @@ export interface OutboxStorage {
 export function memoryStorage(): OutboxStorage {
 	const entries = new Map<number, string>();
 	return {
-		async load() {
-			return [...entries].map(([seq, payload]) => ({ seq, payload }));
-		},
-		async put(seq, payload) {
+		load: () =>
+			Promise.resolve([...entries].map(([seq, payload]) => ({ seq, payload }))),
+		put: (seq, payload) => {
 			entries.set(seq, payload);
+			return Promise.resolve();
 		},
-		async remove(seq) {
+		remove: (seq) => {
 			entries.delete(seq);
+			return Promise.resolve();
 		},
 	};
 }
@@ -42,62 +45,74 @@ export function memoryStorage(): OutboxStorage {
  */
 export function indexedDbStorage(name = "surqlize-outbox"): OutboxStorage {
 	const STORE = "ops";
-	let opened: Promise<IDBDatabase> | undefined;
 
-	const open = () => {
-		opened ??= new Promise<IDBDatabase>((resolve, reject) => {
-			const request = indexedDB.open(name, 1);
-			request.onupgradeneeded = () => request.result.createObjectStore(STORE);
-			request.onsuccess = () => resolve(request.result);
-			request.onerror = () => reject(request.error);
+	/** The result of an IndexedDB request, once it has one. */
+	const result = <R>(request: () => IDBRequest<R>): Effect.Effect<R, unknown> =>
+		Effect.callback<R, unknown>((resume) => {
+			const sent = request();
+			sent.onsuccess = () => resume(Effect.succeed(sent.result));
+			sent.onerror = () => resume(Effect.fail(sent.error));
 		});
-		return opened;
-	};
 
-	const run = async <R>(
+	// The database is opened once, by the first call that needs it.
+	const open = Effect.runSync(
+		Effect.cached(
+			result(() => {
+				const request = indexedDB.open(name, 1);
+				request.onupgradeneeded = () => request.result.createObjectStore(STORE);
+				return request;
+			}),
+		),
+	);
+
+	const run = <R>(
 		mode: IDBTransactionMode,
 		work: (store: IDBObjectStore) => IDBRequest<R>,
-	): Promise<R> => {
-		const db = await open();
-		return new Promise<R>((resolve, reject) => {
-			const request = work(db.transaction(STORE, mode).objectStore(STORE));
-			request.onsuccess = () => resolve(request.result);
-			request.onerror = () => reject(request.error);
-		});
-	};
+	): Effect.Effect<R, unknown> =>
+		Effect.flatMap(open, (db) =>
+			result(() => work(db.transaction(STORE, mode).objectStore(STORE))),
+		);
+
+	const load = Effect.flatMap(open, (db) =>
+		Effect.callback<{ seq: number; payload: string }[], unknown>((resume) => {
+			const out: { seq: number; payload: string }[] = [];
+			const request = db
+				.transaction(STORE, "readonly")
+				.objectStore(STORE)
+				.openCursor();
+			request.onsuccess = () => {
+				const cursor = request.result;
+				if (!cursor) return resume(Effect.succeed(out));
+				out.push({ seq: Number(cursor.key), payload: String(cursor.value) });
+				cursor.continue();
+			};
+			request.onerror = () => resume(Effect.fail(request.error));
+		}),
+	);
 
 	return {
-		async load() {
-			const db = await open();
-			return new Promise((resolve, reject) => {
-				const out: { seq: number; payload: string }[] = [];
-				const request = db
-					.transaction(STORE, "readonly")
-					.objectStore(STORE)
-					.openCursor();
-				request.onsuccess = () => {
-					const cursor = request.result;
-					if (!cursor) return resolve(out);
-					out.push({ seq: Number(cursor.key), payload: String(cursor.value) });
-					cursor.continue();
-				};
-				request.onerror = () => reject(request.error);
-			});
-		},
-		async put(seq, payload) {
-			await run("readwrite", (s) => s.put(payload, seq));
-		},
-		async remove(seq) {
-			await run("readwrite", (s) => s.delete(seq));
-		},
+		load: () => Effect.runPromise(load),
+		put: (seq, payload) =>
+			Effect.runPromise(
+				Effect.asVoid(run("readwrite", (s) => s.put(payload, seq))),
+			),
+		remove: (seq) =>
+			Effect.runPromise(Effect.asVoid(run("readwrite", (s) => s.delete(seq)))),
 	};
 }
+
+/** `storage`'s Promise, as an Effect that fails with what it rejects with. */
+const stored = <A>(call: () => Promise<A>): Effect.Effect<A, unknown> =>
+	Effect.tryPromise({ try: call, catch: (error) => error });
 
 /** What {@link Outbox} needs from the store that owns it. */
 export type OutboxDeps = {
 	storage: OutboxStorage;
-	/** Send a write to the database. Resolves to the stored record, if there is one. */
-	send(op: OutboxOp): Promise<unknown>;
+	/**
+	 * Send a write to the database: the stored record, if there is one. An
+	 * Effect, or a Promise that resolves to it.
+	 */
+	send(op: OutboxOp): Effect.Effect<unknown, unknown> | PromiseLike<unknown>;
 	/** Called with the result of a write the database accepted, before it leaves the outbox. */
 	acknowledge(op: OutboxOp, row: unknown): void;
 	/** Whether an error means the write was refused, so that retrying cannot help. */
@@ -114,7 +129,8 @@ type Entry = {
 	seq: number;
 	op: OutboxOp;
 	inFlight: boolean;
-	waiters: { resolve(row: unknown): void; reject(error: unknown): void }[];
+	/** The callers waiting for the write to settle. */
+	waiters: Deferred.Deferred<unknown, unknown>[];
 };
 
 /**
@@ -129,22 +145,35 @@ type Entry = {
 export class Outbox {
 	#entries: Entry[] = [];
 	#counter = 0;
-	#snapshot: readonly OutboxOp[] = Object.freeze([]);
+	/** The writes waiting to be sent: a new array whenever they change. */
+	readonly #state: SubscriptionRef.SubscriptionRef<readonly OutboxOp[]> =
+		Effect.runSync(
+			SubscriptionRef.make<readonly OutboxOp[]>(Object.freeze([])),
+		);
 	readonly #listeners = new Set<() => void>();
 	#flushing = false;
 	#disposed = false;
 	#loaded = false;
+	/** Done once the writes of an earlier session have been loaded, or that failed. */
+	readonly #loading = Deferred.makeUnsafe<void, unknown>();
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#attempt = 0;
 	/** Resolves once the writes of an earlier session have been loaded. */
 	readonly ready: Promise<void>;
 
 	constructor(private readonly deps: OutboxDeps) {
-		this.ready = this.#load();
+		this.ready = Effect.runPromise(Deferred.await(this.#loading));
+		Effect.runFork(this.#load());
 	}
 
 	/** The writes waiting to be sent, oldest first. The same array until it changes. */
-	getSnapshot = (): readonly OutboxOp[] => this.#snapshot;
+	getSnapshot = (): readonly OutboxOp[] =>
+		SubscriptionRef.getUnsafe(this.#state);
+
+	/** The writes waiting to be sent, as a `Stream`: those now, then each change. */
+	get changes(): Stream.Stream<readonly OutboxOp[]> {
+		return SubscriptionRef.changes(this.#state);
+	}
 
 	/** Subscribe to changes of the waiting writes. */
 	subscribe = (listener: () => void): (() => void) => {
@@ -164,52 +193,69 @@ export class Outbox {
 	 * it, and rejects if it refused it, or if the write cannot be stored.
 	 */
 	enqueue(op: OutboxOp): Promise<unknown> {
+		return Effect.runPromise(this.enqueueEffect(op));
+	}
+
+	/** {@link enqueue}, as an Effect. */
+	enqueueEffect(op: OutboxOp): Effect.Effect<unknown, unknown> {
 		// Once the earlier session's writes are loaded, a write is applied
 		// synchronously, so it shows before the call returns.
-		if (!this.#loaded) return this.ready.then(() => this.enqueue(op));
-		return new Promise<unknown>((resolve, reject) => {
-			const waiter = { resolve, reject };
-			const target = this.#mergeTarget(op);
-			const previous = target?.op;
-			const next: OutboxOp = target
-				? { ...target.op, data: { ...target.op.data, ...op.data } }
-				: { ...op };
-			// Encoded before anything is queued: a write the codec cannot store throws
-			// here, which rejects it with nothing shown and nothing left to be sent.
-			const payload = encode(next);
-			let entry: Entry;
-			if (target) {
-				target.op = next;
-				target.waiters.push(waiter);
-				entry = target;
-			} else {
-				entry = {
-					seq: ++this.#counter,
-					op: next,
-					inFlight: false,
-					waiters: [waiter],
-				};
-				this.#entries.push(entry);
-			}
-			// The write is visible straight away; it is stored before it is sent.
-			this.#changed();
-			this.deps.storage.put(entry.seq, payload).then(
-				() => {
-					this.deps.onWrite?.();
-					void this.flush();
-				},
-				(error) => {
-					if (previous) {
-						entry.op = previous;
-						entry.waiters = entry.waiters.filter((w) => w !== waiter);
-					} else {
-						this.#entries = this.#entries.filter((e) => e !== entry);
-					}
-					this.#changed();
-					reject(error);
-				},
+		if (!this.#loaded) {
+			return Effect.andThen(Deferred.await(this.#loading), () =>
+				this.enqueueEffect(op),
 			);
-		});
+		}
+		const waiter = Deferred.makeUnsafe<unknown, unknown>();
+		const target = this.#mergeTarget(op);
+		const previous = target?.op;
+		const next: OutboxOp = target
+			? { ...target.op, data: { ...target.op.data, ...op.data } }
+			: { ...op };
+		// Encoded before anything is queued: a write the codec cannot store throws
+		// here, which rejects it with nothing shown and nothing left to be sent.
+		let payload: string;
+		try {
+			payload = encode(next);
+		} catch (error) {
+			return Effect.fail(error);
+		}
+		let entry: Entry;
+		if (target) {
+			target.op = next;
+			target.waiters.push(waiter);
+			entry = target;
+		} else {
+			entry = {
+				seq: ++this.#counter,
+				op: next,
+				inFlight: false,
+				waiters: [waiter],
+			};
+			this.#entries.push(entry);
+		}
+		// The write is visible straight away; it is stored before it is sent.
+		this.#changed();
+		Effect.runFork(
+			stored(() => this.deps.storage.put(entry.seq, payload)).pipe(
+				Effect.match({
+					onSuccess: () => {
+						this.deps.onWrite?.();
+						Effect.runFork(this.flushEffect);
+					},
+					onFailure: (error) => {
+						if (previous) {
+							entry.op = previous;
+							entry.waiters = entry.waiters.filter((w) => w !== waiter);
+						} else {
+							this.#entries = this.#entries.filter((e) => e !== entry);
+						}
+						this.#changed();
+						Deferred.doneUnsafe(waiter, Exit.fail(error));
+					},
+				}),
+			),
+		);
+		return Deferred.await(waiter);
 	}
 
 	/**
@@ -227,23 +273,39 @@ export class Outbox {
 		return undefined;
 	}
 
-	async #load(): Promise<void> {
-		const stored = await this.deps.storage.load();
-		const sorted = [...stored].sort((a, b) => a.seq - b.seq);
-		this.#counter = sorted.at(-1)?.seq ?? 0;
-		this.#entries = sorted.map(({ seq, payload }) => ({
-			seq,
-			op: decode(payload) as OutboxOp,
-			inFlight: false,
-			waiters: [],
-		}));
-		this.#loaded = true;
-		this.#changed();
-		void this.flush();
+	#load(): Effect.Effect<void> {
+		return stored(() => this.deps.storage.load()).pipe(
+			Effect.flatMap((stored) =>
+				Effect.try({
+					try: () => {
+						const sorted = [...stored].sort((a, b) => a.seq - b.seq);
+						this.#counter = sorted.at(-1)?.seq ?? 0;
+						this.#entries = sorted.map(({ seq, payload }) => ({
+							seq,
+							op: decode(payload) as OutboxOp,
+							inFlight: false,
+							waiters: [],
+						}));
+						this.#loaded = true;
+						this.#changed();
+					},
+					catch: (error) => error,
+				}),
+			),
+			Effect.exit,
+			Effect.flatMap((exit) =>
+				Effect.sync(() => {
+					// The loaded writes start on their way before a write that waited for
+					// them is queued.
+					if (Exit.isSuccess(exit)) Effect.runFork(this.flushEffect);
+					Deferred.doneUnsafe(this.#loading, exit);
+				}),
+			),
+		);
 	}
 
 	#changed(): void {
-		this.#snapshot = Object.freeze(this.#entries.map((e) => e.op));
+		setNow(this.#state, Object.freeze(this.#entries.map((e) => e.op)));
 		for (const listener of [...this.#listeners]) listener();
 	}
 
@@ -252,53 +314,88 @@ export class Outbox {
 	 * a connection. Safe to call at any time; only one run happens at once. Does
 	 * nothing once the outbox is disposed.
 	 */
-	async flush(): Promise<void> {
-		if (this.#flushing || this.#disposed) return;
-		this.#flushing = true;
-		clearTimeout(this.#timer);
-		this.#timer = undefined;
-		try {
-			while (
-				!this.#disposed &&
-				this.#entries.length > 0 &&
-				this.deps.isOnline()
-			) {
-				if (!(await this.#sendFirst())) return;
-			}
-		} finally {
-			this.#flushing = false;
-		}
+	flush(): Promise<void> {
+		return Effect.runPromise(this.flushEffect);
 	}
 
-	/** Send the oldest write. Returns whether to carry on with the next. */
-	async #sendFirst(): Promise<boolean> {
-		const entry = this.#entries[0] as Entry;
-		entry.inFlight = true;
-		try {
-			const row = await this.deps.send(entry.op);
-			this.deps.acknowledge(entry.op, row);
-			await this.#finish(entry, (w) => w.resolve(row));
-			this.#attempt = 0;
-			return true;
-		} catch (error) {
-			entry.inFlight = false;
-			if (this.deps.isPermanent(error)) {
-				await this.#finish(entry, (w) => w.reject(error));
-				return true;
-			}
-			this.#scheduleRetry();
-			return false;
-		}
+	/** {@link flush}, as an Effect. */
+	get flushEffect(): Effect.Effect<void> {
+		return Effect.suspend(() => {
+			if (this.#flushing || this.#disposed) return Effect.void;
+			this.#flushing = true;
+			clearTimeout(this.#timer);
+			this.#timer = undefined;
+			const sending: Effect.Effect<void> = Effect.suspend(() =>
+				!this.#disposed && this.#entries.length > 0 && this.deps.isOnline()
+					? Effect.flatMap(this.#sendFirst(), (more) =>
+							more ? sending : Effect.void,
+						)
+					: Effect.void,
+			);
+			return Effect.ensuring(
+				sending,
+				Effect.sync(() => {
+					this.#flushing = false;
+				}),
+			);
+		});
 	}
 
-	async #finish(
+	/** Send the oldest write. Succeeds with whether to carry on with the next. */
+	#sendFirst(): Effect.Effect<boolean> {
+		return Effect.suspend(() => {
+			const entry = this.#entries[0] as Entry;
+			entry.inFlight = true;
+			const send = Effect.suspend(() => {
+				const sent = this.deps.send(entry.op);
+				return Effect.isEffect(sent)
+					? (sent as Effect.Effect<unknown, unknown>)
+					: Effect.tryPromise({ try: () => sent, catch: (error) => error });
+			});
+			return send.pipe(
+				Effect.flatMap((row) =>
+					Effect.try({
+						try: () => {
+							this.deps.acknowledge(entry.op, row);
+							return row;
+						},
+						catch: (error) => error,
+					}),
+				),
+				Effect.matchEffect({
+					onSuccess: (row) =>
+						Effect.map(this.#finish(entry, Exit.succeed(row)), () => {
+							this.#attempt = 0;
+							return true;
+						}),
+					onFailure: (error) => {
+						entry.inFlight = false;
+						if (this.deps.isPermanent(error)) {
+							return Effect.as(this.#finish(entry, Exit.fail(error)), true);
+						}
+						this.#scheduleRetry();
+						return Effect.succeed(false);
+					},
+				}),
+			);
+		});
+	}
+
+	#finish(
 		entry: Entry,
-		settle: (w: Entry["waiters"][number]) => void,
-	): Promise<void> {
-		this.#entries = this.#entries.filter((e) => e !== entry);
-		await this.deps.storage.remove(entry.seq).catch(() => {});
-		this.#changed();
-		for (const waiter of entry.waiters) settle(waiter);
+		outcome: Exit.Exit<unknown, unknown>,
+	): Effect.Effect<void> {
+		return Effect.suspend(() => {
+			this.#entries = this.#entries.filter((e) => e !== entry);
+			return Effect.map(
+				Effect.ignore(stored(() => this.deps.storage.remove(entry.seq))),
+				() => {
+					this.#changed();
+					for (const waiter of entry.waiters)
+						Deferred.doneUnsafe(waiter, outcome);
+				},
+			);
+		});
 	}
 
 	#scheduleRetry(): void {
@@ -307,7 +404,7 @@ export class Outbox {
 		const wait = Math.min(maxMs, minMs * 2 ** this.#attempt++);
 		this.#timer = setTimeout(() => {
 			this.#timer = undefined;
-			void this.flush();
+			Effect.runFork(this.flushEffect);
 		}, wait);
 	}
 
