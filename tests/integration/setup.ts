@@ -20,8 +20,8 @@ export const ENGINE_LACKS = {
 } as const;
 
 /**
- * What SurrealDB 4.0, which the embedded engine embeds, changed for a test
- * written to 3.x's answers. Each is work left for surqlize on 4.0.
+ * What SurrealDB 4.0, on a 4.x server and in the embedded engine, changed for
+ * a test written to 3.x's answers. Each is work left for surqlize on 4.0.
  */
 export const SURREALDB_4_CHANGED = {
 	fieldChange:

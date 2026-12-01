@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Schema } from "effect";
-import { RecordId } from "surrealdb";
+import { isTransactionConflict, RecordId } from "surrealdb";
 import { SurrealClient } from "surrealdb/promise";
 import {
 	createStore,
@@ -569,7 +569,7 @@ serverDescribe(ENGINE_LACKS.secondConnection)(
 				// write to the record commits first and the held one is the one that conflicts.
 				await surreal.query(`
 				DEFINE TABLE contended SCHEMALESS;
-				DEFINE EVENT held ON contended WHEN $after.slow = true THEN { sleep(500ms); };
+				DEFINE EVENT held ON contended WHEN $after.slow = true THEN { sleep(200ms); };
 				CREATE contended:c SET n = 0, slow = false;
 			`);
 			},
@@ -587,15 +587,36 @@ serverDescribe(ENGINE_LACKS.secondConnection)(
 				// Every attempt to send the write goes through `update`.
 				const attempts = spyOn(db, "update");
 				const store = createStore(db, { retry: { minMs: 10, maxMs: 50 } });
+				// Another connection changes the record every 50ms, each time while the
+				// store's write is held open, until the store sends that write again:
+				// an update that changes nothing writes nothing, and conflicts with
+				// nothing. SurrealDB 4.0 runs a statement that loses a conflict again by
+				// itself, up to ten times, before it reports the conflict; before 4.0
+				// the first conflict reaches the store. Either way the store must see it.
+				let settled = false;
+				let contending: Promise<void> = Promise.resolve();
+				const contend = async () => {
+					while (!settled && attempts.mock.calls.length < 2) {
+						try {
+							await other.query(
+								"UPDATE contended:c SET n = 2, slow = false, at = time::now()",
+							);
+						} catch (error) {
+							// The held write may commit while this one is under way.
+							if (!isTransactionConflict(error)) throw error;
+						}
+						await new Promise((r) => setTimeout(r, 50));
+					}
+				};
 				try {
 					const write = store
 						.table("contended")
 						.update("c", { n: 1, slow: true });
-					// By now the write is inside the database, held open by the event.
-					await new Promise((r) => setTimeout(r, 200));
-					await other.query("UPDATE contended:c SET n = 2, slow = false");
+					contending = contend();
 
 					await expect(write.committed).resolves.toMatchObject({ n: 1 });
+					settled = true;
+					await contending;
 					const [stored] = await surreal.query("SELECT * FROM contended", {
 						decoder: Schema.Tuple([
 							Schema.Array(Schema.Struct({ n: Schema.Number })),
@@ -607,10 +628,14 @@ serverDescribe(ENGINE_LACKS.secondConnection)(
 					// seen a conflict at all.
 					expect(attempts.mock.calls.length).toBeGreaterThanOrEqual(2);
 				} finally {
+					settled = true;
+					await contending.catch(() => undefined);
 					store.dispose();
 					await other.close();
 				}
 			},
+			// On SurrealDB 4.0 the first send's ten runs are held 200ms each.
+			30_000,
 		);
 	},
 );

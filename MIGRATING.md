@@ -8,7 +8,7 @@ This guide covers what surqlize users meet. For every 2.x call of the SDK itself
 
 ## Installing
 
-The `surrealdb` 3.0 SDK is not on npm. Install it, and surqlize, from git package refs. Each holds the built package, so nothing is built on install. surqlize's tags have the form `surqlize-<version>`, such as `surqlize-1.0.0-alpha.3`. `effect` 4 is a peer of the SDK and of surqlize, so install it too.
+The `surrealdb` 3.0 SDK is not on npm. Install it, and surqlize, from git package refs. Each holds the built package, so nothing is built on install. surqlize's tags have the form `surqlize-<version>`, such as `surqlize-1.0.0-alpha.4`. `effect` 4 is a peer of the SDK and of surqlize, so install it too.
 
 Before:
 
@@ -24,8 +24,8 @@ Before:
 After:
 
 ```bash
-bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3 \
-  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4 \
+bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.4 \
+  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.5 \
   effect@^4.1.7
 ```
 
@@ -33,8 +33,8 @@ bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3 \
 {
   "dependencies": {
     "effect": "^4.1.7",
-    "surqlize": "github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3",
-    "surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4"
+    "surqlize": "github:benpsnyder/surqlize#surqlize-1.0.0-alpha.4",
+    "surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.5"
   }
 }
 ```

@@ -70,22 +70,22 @@ surqlize 1.0 and the `surrealdb` 3.0 SDK are not on npm. Each installs from git,
 
 | Package | From |
 | --- | --- |
-| `surqlize` | `github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3` |
-| `surrealdb` | `github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4` |
+| `surqlize` | `github:benpsnyder/surqlize#surqlize-1.0.0-alpha.4` |
+| `surrealdb` | `github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.5` |
 | `effect` | npm, `^4.1.7` |
-| `@surrealdb/node`, the embedded engine, if you use it | `github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585` |
+| `@surrealdb/node`, the embedded engine, if you use it | `github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-1e43cdd00c54` |
 | `@surrealdb/node-native`, the engine's native addon | npm, `^4.0.0` |
-| `effect-surrealkit`, for `surqlize/surrealkit`, if you use it | `github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.3` |
+| `effect-surrealkit`, for `surqlize/surrealkit`, if you use it | `github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.5` |
 
 ### Bun
 
 ```bash
-bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3 \
-  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4 \
+bun add surqlize@github:benpsnyder/surqlize#surqlize-1.0.0-alpha.4 \
+  surrealdb@github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.5 \
   effect@^4.1.7
 
 # The embedded engine, if you use it
-bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585 \
+bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-1e43cdd00c54 \
   @surrealdb/node-native@^4.0.0
 ```
 
@@ -101,10 +101,10 @@ packages:
 
 catalogs:
   surreal:
-    surqlize: github:benpsnyder/surqlize#surqlize-1.0.0-alpha.3
-    surrealdb: github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4
+    surqlize: github:benpsnyder/surqlize#surqlize-1.0.0-alpha.4
+    surrealdb: github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.5
     effect: ^4.1.7
-    "@surrealdb/node": github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585
+    "@surrealdb/node": github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-1e43cdd00c54
     "@surrealdb/node-native": ^4.0.0
 ```
 
@@ -205,7 +205,7 @@ type Result = t.infer<typeof query>;
 `@surrealdb/node` runs SurrealDB inside your process, in Node.js 22.19 or later, Bun or Deno, with no server. In the 3.0 client an engine is a transport layer: put `Surreal.layer` on `NodeEngine.layer({ storage })` and connect that layer. `@surrealdb/node-native` is the engine itself; 4.0.1 embeds SurrealDB 4.0.1, and installs its platform's build with no build step.
 
 ```bash
-bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585 @surrealdb/node-native@4.0.1
+bun add @surrealdb/node@github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-1e43cdd00c54 @surrealdb/node-native@4.0.1
 ```
 
 ```typescript
@@ -2959,7 +2959,7 @@ different table (`n.out("wrote").out("post")`) is a compile error.
 
 Notes and limits:
 
-- Recursive paths need SurrealDB 2.1 or newer; the CI matrix (3.0.5 to 3.3.0) is
+- Recursive paths need SurrealDB 2.1 or newer; the CI matrix (3.0.5 to 4.0.1) is
   covered by the integration tests.
 - `shortest` is unbounded. If the target is the start record itself, the result
   is `NONE` unless a cycle leads back to it, in which case the result is the walk

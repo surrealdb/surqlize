@@ -969,7 +969,7 @@ export class SelectQuery<
 
 		// SELECT's TIMEOUT rejects a bound string ("Invalid timeout value"), though
 		// UPDATE, CREATE and the others accept it. The cast makes the parameter a
-		// duration on every supported server version (3.0.5 to 3.3.0).
+		// duration on every supported server version (3.0.5 to 4.0.1).
 		if (this._timeout)
 			query += /* surql */ ` TIMEOUT <duration> ${ctx.var(this._timeout)}`;
 
